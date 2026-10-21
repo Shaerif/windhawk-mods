@@ -1,11 +1,11 @@
 # Windhawk mods for Windows 11: window management, focus, and clipboard fixes
 
-A set of ten custom [Windhawk](https://windhawk.net) mods for Windows 11. Nine of them fix a single everyday annoyance: windows that open off screen, no way to cycle through an app's windows, focus that needs a click, tall title bars you can't fold away, apps that forget where you put them, a clipboard that freezes, Copy as path when you only want the names of one or many files and folders, an auto-hidden taskbar that slides in behind a window, and a taskbar you can't make taller. The tenth logs which Windows API call Windows Update uses when it restarts your PC. They're written in C++, nine are MIT licensed and the taskbar resize mod is GPL-3.0, and you can install any of them on its own.
+A set of eleven custom [Windhawk](https://windhawk.net) mods for Windows 11. Ten of them fix a single everyday annoyance: windows that open off screen, no way to cycle through an app's windows, focus that needs a click, tall title bars you can't fold away, apps that forget where you put them, a clipboard that freezes, Copy as path when you only want the names of one or many files and folders, an auto-hidden taskbar that slides in behind a window, a taskbar you can't make taller, and taskbar buttons that pop up thumbnails and tooltips whenever you hover them. The eleventh logs which Windows API call Windows Update uses when it restarts your PC. They're written in C++, ten are MIT licensed and the taskbar resize mod is GPL-3.0, and you can install any of them on its own.
 
 We build these because Windows 11 leaves small gaps that Mac and Linux desktops filled years ago. We'd rather patch a gap once, in a mod we can read and change, than live with it or install a large tweaking suite for one feature.
 
 ## Documentation
-Eight of the ten mods have their own step-by-step tutorial in the docs folder. The [docs index](docs/README.md) lists them. Taskbar Always On Top and Taskbar Resize and Rows Without Symbols have no tutorial yet.
+Eight of the eleven mods have their own step-by-step tutorial in the docs folder. The [docs index](docs/README.md) lists them. Taskbar Always On Top, Taskbar Resize and Rows Without Symbols and Taskbar Disable Thumbnails have no tutorial yet.
 
 ## Contents
 - [Quick summary](#quick-summary)
@@ -33,6 +33,7 @@ Eight of the ten mods have their own step-by-step tutorial in the docs folder. T
 | Restart API Logger | Windows Update restarts your PC and you can't tell which API call it used | MoUsoCoreWorker.exe and TrustedInstaller.exe | `mods/restart-api-logger.wh.cpp` |
 | Taskbar Always On Top | An auto-hidden taskbar slides in behind a window that covers the screen edge | explorer.exe | `mods/taskbar-always-on-top.wh.cpp` |
 | Taskbar Resize and Rows Without Symbols | The taskbar has one fixed height and no way to drag it taller | explorer.exe | `mods/taskbar-resize-rows-nosymbols.wh.cpp` |
+| Taskbar Disable Thumbnails | Hovering a taskbar button pops up a thumbnail and a tooltip | explorer.exe | `mods/taskbar-disable-thumbnails.wh.cpp` |
 
 ## Why we build these mods
 Windhawk lets you change how Windows behaves by injecting small pieces of code into running programs. It doesn't patch system files on disk. That makes it a good fit for narrow fixes, because a mod is one readable file and you can turn it off at any time.
@@ -45,7 +46,7 @@ We follow three rules when we write a mod:
 The first mod in this repo came from a real problem. A Windows installer opened its window outside the visible area and wouldn't come back. That's why the rescue mod exists, and why it checks each window once instead of fighting you every time you drag one near an edge.
 
 ## The mods
-Eight of the ten mods have a step-by-step tutorial in the docs folder, with a screenshot for each step where one was captured. The sections below are short on purpose. The tutorial has the settings, the limits and what's been tested.
+Eight of the eleven mods have a step-by-step tutorial in the docs folder, with a screenshot for each step where one was captured. The sections below are short on purpose. The tutorial has the settings, the limits and what's been tested.
 
 ### Off-Screen Window Rescue
 Some windows open at coordinates that don't exist on your screen. Installers, old apps, and apps that remember a monitor you've unplugged do this. When a normal window first appears and less than half of it can be seen, with the default setting, this mod moves it to the center of the work area. It checks each window once, so you can still drag a window partly off the edge afterward.
@@ -122,6 +123,15 @@ Settings: RowHeight (default 48), Rows (default 1), MinRows (default 1), MaxRows
 Limits: it works in explorer.exe only, on x86-64. Only a horizontal taskbar on the primary monitor is resized. Only one program can use XAML diagnostics in explorer at a time, so it can clash with Windows 11 Taskbar Styler, TranslucentTB or ExplorerBlurMica.
 
 It adapts GPL-3.0 code from Windows 11 Taskbar Styler, so this one mod is GPL-3.0. See [Credits](#credits). Version 0.1.20 passed layout, click and drag checks on build 29712 in a VM, and layout checks at 1 to 4 rows on build 26300 on our PC. The readme inside the mod has a changelog.
+
+### Taskbar Disable Thumbnails
+Hover a taskbar button and Windows 11 pops up a thumbnail and a text tooltip. This mod stops both, and it doesn't swap the thumbnails for a text list. It needs no PDB symbols, so it can load on a build where Microsoft hasn't published them. Tooltips are blocked by hooking the XAML ToolTip method that opens them, through the public COM layout. Thumbnails are held back by a symbol-based layer when symbols exist, and otherwise by a Win32 layer that blocks the show call of the popup window while the mouse is over the taskbar. Tray icon tooltips, the clock, Start, Search and the Task View switcher stay as they are.
+
+Settings: enabled (default on) and debugLog (default off).
+
+Limits: it works in explorer.exe only, on x86-64. The Win32 thumbnail layer can't tell a thumbnail from other XAML popups on the taskbar yet, so a tray tooltip or a jump list may be blocked too. A click on a grouped button isn't handled. Version 0.1.0 hid the hover thumbnail in a VM on build 29712, and the thumbnail came back with the mod off. It hasn't been tried on build 26300 yet. Hide Taskbar Tooltips hooks the same tooltip method, and we haven't tried the two together.
+
+It credits m417z's Disable Taskbar Thumbnails and gilnett's Hide Taskbar Tooltips as behavior references. No code was taken from them. See [Credits](#credits).
 
 ## Install
 You need [Windhawk](https://windhawk.net) installed first. Then pick one way.
@@ -235,7 +245,7 @@ windhawk-cli.exe mod settings set <id> "'key=value'"
 ```
 
 - Build time: Windhawk compiles a mod in about 45 to 60 seconds on our machine.
-- License: MIT for nine mods. Taskbar Resize and Rows Without Symbols is GPL-3.0, because it adapts GPL-3.0 code. You can copy, change, and redistribute any mod under its license.
+- License: MIT for ten mods. Taskbar Resize and Rows Without Symbols is GPL-3.0, because it adapts GPL-3.0 code. You can copy, change, and redistribute any mod under its license.
 
 | Mod ID | Version | Scope | Settings keys |
 | --- | --- | --- | --- |
@@ -249,10 +259,11 @@ windhawk-cli.exe mod settings set <id> "'key=value'"
 | restart-api-logger | 0.1.0 | MoUsoCoreWorker.exe, TrustedInstaller.exe | logLevel, fileLog |
 | taskbar-always-on-top | 0.1.4 | explorer.exe | includeSecondary, intervalMs, debugLog |
 | taskbar-resize-rows-nosymbols | 0.1.20 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, EdgeResizeEnabled, EdgeResizeGripPixels, DebugLog |
+| taskbar-disable-thumbnails | 0.1.0 | explorer.exe | enabled, debugLog |
 
 
 ## Status
-Tested on Windows 11 build 26300 with a single monitor. Eight of the ten mods have a recorded live test. The restart API logger and the taskbar resize mod don't. Taskbar Always On Top was also tested on build 29683 in a VM. The guides in the docs folder have the screenshots.
+Tested on Windows 11 build 26300 with a single monitor. Eight of the eleven mods have a recorded live test. The restart API logger and the taskbar resize mod don't. Taskbar Always On Top was also tested on build 29683 in a VM. The guides in the docs folder have the screenshots.
 
 - Title Bar Scroll Roll-Up: checked on a plain test window. Scroll up rolled it up and scroll down brought it back.
 - Off-Screen Window Rescue: a window opened at x=-3000 stayed there with the mod off and moved to the center with the mod on. It hasn't been tested on a real MSI installer yet.
@@ -266,7 +277,7 @@ Tested on Windows 11 build 26300 with a single monitor. Eight of the ten mods ha
 - Taskbar Resize and Rows Without Symbols: version 0.1.20 was tested on build 29712 in a VM at 1 to 4 rows, with the taskbar at the bottom and at the top, auto-hide on, 150% scaling and 40 open windows. Start, Show desktop, the clock and the drag grip worked in every case, and turning the mod off and on after Task View and Alt+Tab didn't crash explorer. On our PC (build 26300, 150%) it loaded into explorer.exe and its own layout dumps at 1 to 4 rows pass. Checks there with a real mouse and a second monitor haven't been done yet.
 
 ## Credits
-Nine of the ten mods are original work. They use no code from other projects,
+Ten of the eleven mods are original work. They use no code from other projects,
 only public Windows APIs, and each one is MIT licensed.
 
 Taskbar Resize and Rows Without Symbols is the exception, and its own readme
@@ -287,4 +298,4 @@ Because of that adapted code, the resize mod is GPL-3.0.
 These mods come with no warranty of any kind, and you use them at your own risk. The author isn't liable for any damage, data loss, crash, or other harm they cause. A mod runs inside Windows apps, so test it on your own machine before you rely on it.
 
 ## License
-MIT for nine of the ten mods. The full text is in the [LICENSE](LICENSE) file. After the MIT terms, the file adds a Use at your own risk notice that says the mods come with no warranty or guarantee of any kind. Taskbar Resize and Rows Without Symbols is GPL-3.0, since it adapts GPL-3.0 code from Windows 11 Taskbar Styler. Its header says so.
+MIT for ten of the eleven mods. The full text is in the [LICENSE](LICENSE) file. After the MIT terms, the file adds a Use at your own risk notice that says the mods come with no warranty or guarantee of any kind. Taskbar Resize and Rows Without Symbols is GPL-3.0, since it adapts GPL-3.0 code from Windows 11 Taskbar Styler. Its header says so.
