@@ -4,10 +4,11 @@
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
 // @version         0.1.7
 // @author          Shaerif
+// @github          https://github.com/Shaerif
 // @license         GPL-3.0
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lcomctl32 -lgdi32 -lole32 -loleaut32 -lruntimeobject -lshcore
+// @compilerOptions -lgdi32 -lole32 -loleaut32 -lruntimeobject
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -33,11 +34,16 @@ published PDB files for a new taskbar build.
   by default.
 
 ## Limits
-- Only a horizontal taskbar on the primary monitor is resized. Secondary
-  taskbars may follow, with no guarantee.
-- Only one program can use XAML diagnostics in explorer at a time. This mod
-  can clash with Windows 11 Taskbar Styler, TranslucentTB or ExplorerBlurMica
-  when they run at the same time.
+- The drag grip is for the primary taskbar, and only while it's horizontal.
+  Secondary taskbars can follow the height, but I didn't test that.
+- With the wrap option off, the search box and the highlight behind the
+  active button stretch to the full height of a taller taskbar. Windows
+  draws them that way, the mod doesn't change them.
+- Other programs that reach explorer through XAML diagnostics (Windows 11
+  Taskbar Styler, TranslucentTB, ExplorerBlurMica) share that interface with
+  this mod. On build 29683 I ran Styler 1.10 with the WinXP theme next to this
+  mod for about half a minute and saw no problem. That was one build and one
+  short run, so I can't promise more.
 
 ## Credits
 Three projects shaped this mod.
@@ -58,8 +64,7 @@ Three projects shaped this mod.
   TranslucentTB project, under GPL-3.0, so that's where this part began. Link:
   https://github.com/TranslucentTB/TranslucentTB/tree/develop/ExplorerTAP
 
-Because it adapts GPL-3.0 code, this mod is GPL-3.0. The other mods in the repo
-are MIT.
+Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 */
 // ==/WindhawkModReadme==
 
@@ -70,7 +75,7 @@ are MIT.
   $description: Height of one taskbar row in pixels at 100% scaling. Windows uses 48.
 - Rows: 1
   $name: Rows
-  $description: The row count to start with. A drag on the top edge overrides it, and the dragged value is remembered.
+  $description: The row count to start with. A drag on the top edge sets the count and the mod remembers it. A new value here replaces the dragged one while the mod is on.
 - MinRows: 1
   $name: Minimum rows
 - MaxRows: 4
@@ -88,7 +93,7 @@ are MIT.
   $description: Height of the drag area at the top edge, in pixels at 100% scaling.
 - DebugLog: false
   $name: Debug log file
-  $description: Writes a log and a dump of the taskbar layout to the wh-work\multirow-test folder inside your temp folder. Use it only to find a problem.
+  $description: Writes a log and a dump of the taskbar layout to the taskbar-resize-rows-nosymbols folder inside your temp folder. Use it only to find a problem.
 */
 // ==/WindhawkModSettings==
 
@@ -133,16 +138,18 @@ namespace wuxm = winrt::Windows::UI::Xaml::Media;
 ////////////////////////////////////////////////////////////////////////////////
 // Settings and shared state
 
+// LoadSettings writes these on the Windhawk thread while the grip thread and
+// the XAML threads read them, so each field is atomic.
 struct {
-    int rowHeight;
-    int rows;
-    int minRows;
-    int maxRows;
-    int iconSize;
-    bool multirowLayout;
-    bool edgeResizeEnabled;
-    int edgeResizeGripPixels;
-    bool debugLog;
+    std::atomic<int> rowHeight;
+    std::atomic<int> rows;
+    std::atomic<int> minRows;
+    std::atomic<int> maxRows;
+    std::atomic<int> iconSize;
+    std::atomic<bool> multirowLayout;
+    std::atomic<bool> edgeResizeEnabled;
+    std::atomic<int> edgeResizeGripPixels;
+    std::atomic<bool> debugLog;
 } g_settings;
 
 std::atomic<int> g_effectiveRows{1};
@@ -172,7 +179,7 @@ void LoadSettings() {
         ClampInt(Wh_GetIntSetting(L"EdgeResizeGripPixels"), 2, 32);
     g_settings.debugLog = Wh_GetIntSetting(L"DebugLog") != 0;
 
-    int rows = g_settings.rows;
+    int rows = g_settings.rows.load();
     int dragged = Wh_GetIntValue(L"EdgeResizeRows", 0);
     if (dragged > 0) {
         rows = dragged;
@@ -196,9 +203,7 @@ std::wstring DebugFilePath(PCWSTR fileName) {
     if (!length || length >= ARRAYSIZE(temp)) {
         return L"";
     }
-    std::wstring dir = std::wstring(temp) + L"wh-work";
-    CreateDirectory(dir.c_str(), nullptr);
-    dir += L"\\multirow-test";
+    std::wstring dir = std::wstring(temp) + L"taskbar-resize-rows-nosymbols";
     CreateDirectory(dir.c_str(), nullptr);
     return dir + L"\\" + fileName;
 }
@@ -1193,8 +1198,9 @@ void WINAPI DumpForCurrentThread(PVOID) {
             WCHAR header[160];
             _snwprintf(header, ARRAYSIZE(header) - 1,
                        L"rows %d, multirow %d, row height %d\r\n",
-                       g_effectiveRows.load(), g_settings.multirowLayout,
-                       g_settings.rowHeight);
+                       g_effectiveRows.load(),
+                       g_settings.multirowLayout.load(),
+                       g_settings.rowHeight.load());
             header[ARRAYSIZE(header) - 1] = L'\0';
             std::wstring out = header;
             int budget = 4000;
@@ -1261,7 +1267,7 @@ void TrackElement(InstanceHandle handle,
     } else if (kind == ElementKind::Repeater) {
         entry.layoutUpdatedToken = element.LayoutUpdated(
             [handle](wf::IInspectable const&, wf::IInspectable const&) {
-                if (g_inArrangeRows) {
+                if (g_unloading || g_inArrangeRows) {
                     return;
                 }
                 g_inArrangeRows = true;
@@ -1278,7 +1284,7 @@ void TrackElement(InstanceHandle handle,
     } else if (kind == ElementKind::TrayItems) {
         entry.layoutUpdatedToken = element.LayoutUpdated(
             [handle](wf::IInspectable const&, wf::IInspectable const&) {
-                if (g_inArrangeRows) {
+                if (g_unloading || g_inArrangeRows) {
                     return;
                 }
                 g_inArrangeRows = true;
@@ -1720,15 +1726,37 @@ void RunOnTrackedThreads(RunFromWindowThreadProc_t proc) {
         std::lock_guard<std::mutex> lock(g_threadsMutex);
         threads = g_trackedThreads;
     }
+    // The unload pass is the last chance to unregister the XAML callbacks of a
+    // thread, so it tries a few times. Other passes try once and move on.
+    int attempts = g_unloading ? 3 : 1;
     for (DWORD threadId : threads) {
-        HWND hWnd = FindAnyWindowOfThread(threadId);
-        if (!hWnd || !RunFromWindowThread(hWnd, proc, nullptr)) {
+        bool reached = false;
+        for (int attempt = 0; attempt < attempts && !reached; attempt++) {
+            if (attempt > 0) {
+                Sleep(100);
+            }
+            HWND hWnd = FindAnyWindowOfThread(threadId);
+            reached = hWnd && RunFromWindowThread(hWnd, proc, nullptr);
+        }
+        if (!reached) {
+            // In the unload pass this leaves the callbacks of that thread
+            // registered, and XAML objects can only be touched from their own
+            // thread, so nothing more can be done from here. While the code
+            // is still loaded each callback returns at once because
+            // g_unloading is set. If the thread is gone, so are the
+            // elements. A thread that stays alive with no window and raises
+            // one of these events after the unload is the case left open.
             Wh_Log(L"Can't reach UI thread %u", threadId);
         }
     }
 }
 
 void ApplyRowsEverywhere(bool forceRecalc = false) {
+    // The grip thread calls this. Once unloading has started it must not
+    // block on a taskbar thread, because Wh_ModBeforeUninit is waiting for it.
+    if (g_unloading) {
+        return;
+    }
     RunOnTrackedThreads(ApplyAllForCurrentThread);
     RequestTaskbarRecalc(forceRecalc);
 }
@@ -1750,9 +1778,15 @@ constexpr ULONGLONG kGripSettleMs = 300;
 // fight on every tick.
 constexpr ULONGLONG kGripRaiseGapMs = 1000;
 constexpr UINT kGripTimerMs = 100;
+// How long a process without a taskbar window is watched before the grip
+// thread gives up: 240 checks, 500 ms apart, which is two minutes.
+constexpr int kGripRoleWaitChecks = 240;
+constexpr DWORD kGripRoleWaitMs = 500;
 
 HANDLE g_gripThread;
-std::atomic<DWORD> g_gripThreadId{0};
+// Manual reset event, set by StopGrip. Created in StartGrip and closed in
+// StopGrip after the thread has ended.
+HANDLE g_gripStopEvent;
 std::atomic<HWND> g_gripWnd{nullptr};
 bool g_dragging;
 int g_dragStartY;
@@ -1801,13 +1835,26 @@ bool IsFullscreenWindowOnTaskbarMonitor(HWND hTaskbarWnd) {
     if (!foreground || foreground == hTaskbarWnd || IsZoomed(foreground)) {
         return false;
     }
-    WCHAR className[32];
+    WCHAR className[32]{};
     if (GetClassName(foreground, className, ARRAYSIZE(className)) &&
         (_wcsicmp(className, L"Progman") == 0 ||
          _wcsicmp(className, L"WorkerW") == 0 ||
          // Start, Search and other shell flyouts. They cover the monitor
          // while the taskbar stays on screen.
          _wcsicmp(className, L"Windows.UI.Core.CoreWindow") == 0)) {
+        return false;
+    }
+    // The taskbar's own XAML host window and its thumbnail popups cover the
+    // monitor when the taskbar has focus (after Win+D, say). They live in the
+    // taskbar process. A File Explorer window lives there too, so the class
+    // is checked as well and a full screen folder window still hides the grip.
+    DWORD foregroundPid = 0;
+    DWORD taskbarPid = 0;
+    GetWindowThreadProcessId(foreground, &foregroundPid);
+    GetWindowThreadProcessId(hTaskbarWnd, &taskbarPid);
+    if (foregroundPid && foregroundPid == taskbarPid &&
+        (_wcsicmp(className, L"XamlExplorerHostIslandWindow") == 0 ||
+         _wcsicmp(className, L"Xaml_WindowedPopupClass") == 0)) {
         return false;
     }
     MONITORINFO monitorInfo{sizeof(monitorInfo)};
@@ -1959,7 +2006,6 @@ void FinishDrag(HWND hWnd, PCWSTR reason) {
     int rows = g_effectiveRows.load();
     Wh_Log(L"Drag end (%s), rows %d, was %d", reason, rows, g_dragStartRows);
     Wh_SetIntValue(L"EdgeResizeRows", rows);
-    Wh_SetIntValue(L"EdgeResizeRowsSetting", g_settings.rows);
     // Once more without the throttle, so the last row change during the drag
     // always reaches the XAML height and explorer.
     ApplyRowsEverywhere(/*forceRecalc=*/true);
@@ -1977,7 +2023,8 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (!g_dragging) {
                 UpdateGripWindowPosition(hWnd);
             }
-            if (ULONGLONG due = g_dumpDueTick; due && GetTickCount64() >= due) {
+            if (ULONGLONG due = g_dumpDueTick;
+                due && !g_unloading && GetTickCount64() >= due) {
                 g_dumpDueTick = 0;
                 RunOnTrackedThreads(DumpForCurrentThread);
             }
@@ -2077,7 +2124,32 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     return DefWindowProc(hWnd, msg, wParam, lParam);
 }
 
+// Waits until this process has a taskbar window. The grip thread runs in every
+// explorer.exe the mod loads into, and only the process that owns the taskbar
+// needs a grip. The mod can load before Shell_TrayWnd exists (at sign in), so
+// this looks right away and then twice a second for kGripRoleWaitChecks tries.
+// A process that has no taskbar by then, such as a File Explorer window
+// process, ends the thread without a window or a timer. Returns false when
+// there is nothing to do or a stop was requested.
+bool WaitForTaskbarProcess() {
+    for (int i = 0; i < kGripRoleWaitChecks; i++) {
+        if (FindCurrentProcessTaskbarWnd()) {
+            return true;
+        }
+        if (WaitForSingleObject(g_gripStopEvent, kGripRoleWaitMs) !=
+            WAIT_TIMEOUT) {
+            return false;
+        }
+    }
+    Wh_Log(L"No taskbar in this process, the grip stays off");
+    return false;
+}
+
 DWORD WINAPI GripThreadProc(void*) {
+    if (!WaitForTaskbarProcess()) {
+        return 0;
+    }
+
     // Same coordinate space as the taskbar window and GetCursorPos.
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -2104,6 +2176,12 @@ DWORD WINAPI GripThreadProc(void*) {
     SetLayeredWindowAttributes(hWnd, 0, kGripAlpha, LWA_ALPHA);
     Wh_Log(L"Grip window created");
     g_gripWnd = hWnd;
+    // StopGrip sets the event before it reads g_gripWnd. This thread sets
+    // g_gripWnd before it reads the event. So one of the two always sees the
+    // other, and a stop that arrived during startup isn't lost.
+    if (WaitForSingleObject(g_gripStopEvent, 0) == WAIT_OBJECT_0) {
+        PostMessage(hWnd, WM_CLOSE, 0, 0);
+    }
     UpdateGripWindowPosition(hWnd);
 
     MSG msg;
@@ -2121,28 +2199,48 @@ void StartGrip() {
     if (g_gripThread || !g_settings.edgeResizeEnabled) {
         return;
     }
-    DWORD threadId = 0;
-    g_gripThread =
-        CreateThread(nullptr, 0, GripThreadProc, nullptr, 0, &threadId);
-    g_gripThreadId = threadId;
+    g_gripStopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    if (!g_gripStopEvent) {
+        return;
+    }
+    g_gripThread = CreateThread(nullptr, 0, GripThreadProc, nullptr, 0, nullptr);
+    if (!g_gripThread) {
+        CloseHandle(g_gripStopEvent);
+        g_gripStopEvent = nullptr;
+    }
 }
 
+// Returns only after the grip thread has ended. It doesn't give up on a slow
+// thread, because Windhawk unloads this code once the uninit functions return,
+// and a thread still running in it would crash explorer. The wait keeps
+// answering messages sent to the calling thread, so it can't deadlock with a
+// grip thread that is inside a SendMessage to this one.
 void StopGrip() {
     if (!g_gripThread) {
         return;
     }
-    HWND hWnd = g_gripWnd;
-    if (hWnd) {
+    SetEvent(g_gripStopEvent);
+    if (HWND hWnd = g_gripWnd) {
         PostMessage(hWnd, WM_CLOSE, 0, 0);
-    } else if (DWORD threadId = g_gripThreadId) {
-        PostThreadMessage(threadId, WM_QUIT, 0, 0);
     }
-    if (WaitForSingleObject(g_gripThread, 5000) != WAIT_OBJECT_0) {
-        Wh_Log(L"Grip thread didn't stop in time");
+    for (;;) {
+        DWORD result = MsgWaitForMultipleObjects(1, &g_gripThread, FALSE,
+                                                 INFINITE, QS_SENDMESSAGE);
+        if (result == WAIT_OBJECT_0) {
+            break;
+        }
+        if (result == WAIT_OBJECT_0 + 1) {
+            MSG msg;
+            PeekMessage(&msg, nullptr, 0, 0, PM_NOREMOVE);
+            continue;
+        }
+        WaitForSingleObject(g_gripThread, INFINITE);
+        break;
     }
     CloseHandle(g_gripThread);
     g_gripThread = nullptr;
-    g_gripThreadId = 0;
+    CloseHandle(g_gripStopEvent);
+    g_gripStopEvent = nullptr;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2310,8 +2408,8 @@ BOOL Wh_ModInit() {
 void Wh_ModAfterInit() {
     Wh_Log(L">");
     LogLine(L"Loaded " WH_MOD_VERSION L": rows %d (effective %d), multirow %d, row height %d",
-            g_settings.rows, g_effectiveRows.load(), g_settings.multirowLayout,
-            g_settings.rowHeight);
+            g_settings.rows.load(), g_effectiveRows.load(),
+            g_settings.multirowLayout.load(), g_settings.rowHeight.load());
 
     if (GetTaskbarUiWnd()) {
         Wh_Log(L"Taskbar XAML island found, connecting");
@@ -2354,13 +2452,13 @@ void Wh_ModSettingsChanged() {
     LoadSettings();
     if (g_settings.rows != oldRowsSetting) {
         // A new Rows value in the settings wins over the dragged one.
-        g_effectiveRows = g_settings.rows;
+        g_effectiveRows = g_settings.rows.load();
         Wh_SetIntValue(L"EdgeResizeRows", 0);
     }
 
     LogLine(L"Settings: rows %d (effective %d), multirow %d, row height %d",
-            g_settings.rows, g_effectiveRows.load(), g_settings.multirowLayout,
-            g_settings.rowHeight);
+            g_settings.rows.load(), g_effectiveRows.load(),
+            g_settings.multirowLayout.load(), g_settings.rowHeight.load());
 
     if (g_settings.edgeResizeEnabled) {
         StartGrip();
