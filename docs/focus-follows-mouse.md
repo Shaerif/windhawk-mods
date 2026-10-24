@@ -111,7 +111,7 @@ You'll find these in the mod's Settings tab in Windhawk. The keys and defaults c
 
 | Key | Name in Windhawk | Default | Allowed values | Effect |
 | --- | --- | --- | --- | --- |
-| enabled | Focus the window under the mouse | on | on, off | On turns hover focus on. Off puts back the Windows values the mod saved the first time it applied its values with enabled on. |
+| enabled | Focus the window under the mouse | on | on, off | On turns hover focus on. Off puts back your saved Windows values from the registry, if the mod turned hover focus on since it loaded. |
 | delayMs | Hover delay (milliseconds) | 300 | 0 to 5000 milliseconds. A value below 0 counts as 0 and a value above 5000 counts as 5000. | How long the pointer has to rest on a window before it gets focus. |
 | raiseWindow | Bring the window to the front when it gets focus | off | on, off | On also brings the focused window to the front. Off gives it focus and leaves it where it is in the stack. |
 
@@ -130,18 +130,23 @@ The mod loads only into explorer.exe, but it doesn't hook anything there. It cha
 
 These are Windows system settings, not Explorer settings, which is why the mod can live in explorer.exe. We haven't tested whether the change reaches every app's windows.
 
-The first time it applies its values, the mod reads and saves the three values Windows had. When you turn enabled off, or when the mod unloads, it writes those saved values back. It doesn't write to the registry. The mod's own notes say Windows resets these values at the next sign in, and the mod sets them again each time Explorer starts.
+The mod only changes these values for the current sign in. It doesn't write to the registry, so the registry still holds your own saved choice, and that's where the mod reads the values it puts back. That's bit 0 (hover focus) and bit 6 (raise on hover) of UserPreferencesMask, plus ActiveWndTrackTimeout, all under HKEY_CURRENT_USER\Control Panel\Desktop. If ActiveWndTrackTimeout isn't there, the mod uses 0, which is the Windows default. When you turn enabled off, or when the mod unloads, it reads them again and writes them back for the session. So a change you made in Control Panel while the mod ran is the one you get back.
+
+Version 0.1.0 worked differently. It saved the live values when it first applied its own, and those were the values it put back. After an Explorer crash or restart with the mod on, the next load read the mod's own values as the original, so a later disable left hover focus on. With hover focus stuck on, the pointer could jump to the middle of a window after a switch from the taskbar. Version 0.1.1 reads the registry instead, and that's the fix.
+
+The mod's own notes say Windows resets these values at the next sign in, and the mod sets them again each time Explorer starts.
 
 ## Limits and troubleshooting
 These come from the code and the mod's own readme.
 
 Limits.
 - If you change these options in Windows Settings while the mod runs, the mod keeps its own values until you change a mod setting or reload it.
-- When the mod unloads, it puts back the values it saved the first time it applied its values with enabled on. If enabled was never on, it saved nothing and puts nothing back. A change you made in Windows Settings in between is replaced by those older values.
+- When the mod unloads, it puts back your saved values from the registry. If enabled was never on since it loaded, it changed nothing and puts nothing back.
+- If Explorer crashes and you disable the mod before Explorer comes back, the mod never gets the chance to clean up, and hover focus stays on for the rest of the sign in. Sign out and back in, or turn the mod on and off once.
 - Windows decides which windows count. Menus and the taskbar behave as Windows decides.
 - If the mod can't read the current values when it first applies its own, it doesn't change anything.
 
-Focus doesn't move when you hover. Look in the Windhawk log for the Applied line. If you see Could not read the current hover focus settings instead, the mod couldn't read the Windows values and it left everything as it was. Check that Focus the window under the mouse is on, too.
+Focus doesn't move when you hover. Look in the Windhawk log for the Applied line. If you see Could not read the saved hover focus settings instead, the mod couldn't read your saved values from the registry and it left everything as it was. Check that Focus the window under the mouse is on, too.
 
 The window still jumps to the front. Check that Bring the window to the front when it gets focus is off. The mod writes it into the Applied line as raise=0 or raise=1.
 
@@ -165,7 +170,7 @@ windhawk-cli.exe mod disable local@focus-follows-mouse --yes
 windhawk-cli.exe mod remove local@focus-follows-mouse --yes
 ```
 
-When the mod unloads, it writes the saved Windows values back and logs Restored original hover focus settings. That only happens if it saved them, which it does the first time it applies its values with Focus the window under the mouse on.
+When the mod unloads, it writes your saved Windows values back and logs a line that starts with Restored saved hover focus settings and lists the values. That only happens if the mod turned hover focus on since it loaded.
 
 ## Use at your own risk
 This mod comes with no warranty of any kind, and you use it at your own risk. The author isn't liable for any damage, data loss, crash, or other harm it causes. The full terms are in the [LICENSE](../LICENSE) file.

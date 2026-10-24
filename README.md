@@ -241,7 +241,7 @@ windhawk-cli.exe mod settings set <id> "'key=value'"
 | --- | --- | --- | --- |
 | offscreen-window-rescue | 0.2.0 | all apps except listed excludes | minVisiblePercent, logMoves |
 | same-app-window-cycler | 0.1.0 | explorer.exe | modifier, includeMinimized, currentDesktopOnly |
-| focus-follows-mouse | 0.1.0 | explorer.exe | enabled, delayMs, raiseWindow |
+| focus-follows-mouse | 0.1.1 | explorer.exe | enabled, delayMs, raiseWindow |
 | titlebar-scroll-rollup | 0.1.0 | explorer.exe | enabled, reverse, modifier |
 | window-rules | 0.1.1 | all apps except listed excludes | enabled, logRules, rules |
 | clipboard-hang-watchdog | 0.1.0 | explorer.exe | thresholdSeconds, action, killAfterSeconds, maxLogKB, protectedProcesses |
