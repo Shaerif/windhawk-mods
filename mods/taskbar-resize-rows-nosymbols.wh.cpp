@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.19
+// @version         0.1.20
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -1332,7 +1332,34 @@ void ArrangeRows(TrackedElement& entry) {
                        margin.Right - wantedRight <= widest &&
                        perRow[rows] == 0 && items.size() == lastItemCount;
     lastItemCount = items.size();
-    if (std::fabs(margin.Right - wantedRight) > 1 && !smallGrowth) {
+    // When a button was left over at some list width, the list gets
+    // narrower and Windows moves a button to its overflow menu. The buttons
+    // left then fit with room to spare, which asks for the wider list again,
+    // where Windows shows the button and it's left over once more (seen with
+    // 50 windows at 2 rows, 8 changes a second). So the width where a button
+    // was left over isn't asked for again while the same buttons are shown
+    // and the row count stays. A window that opens or closes changes the
+    // button count and ends that.
+    static thread_local double leftOverMargin = 0;
+    static thread_local size_t leftOverItems = 0;
+    static thread_local int leftOverRows = 0;
+    if (perRow[rows] > 0) {
+        leftOverMargin = margin.Right;
+        leftOverItems = 0;
+        leftOverRows = rows;
+    } else if (leftOverMargin != 0 && leftOverItems == 0) {
+        leftOverItems = items.size();
+    }
+    bool backToLeftOver = leftOverMargin != 0 && leftOverRows == rows &&
+                          items.size() == leftOverItems &&
+                          wantedRight <= leftOverMargin + 0.5;
+    if (leftOverMargin != 0 && (leftOverRows != rows ||
+                                (leftOverItems != 0 &&
+                                 items.size() != leftOverItems))) {
+        leftOverMargin = 0;
+    }
+    if (std::fabs(margin.Right - wantedRight) > 1 && !smallGrowth &&
+        !backToLeftOver) {
         static thread_local ULONGLONG windowStart = 0;
         static thread_local int changes = 0;
         ULONGLONG now = GetTickCount64();
