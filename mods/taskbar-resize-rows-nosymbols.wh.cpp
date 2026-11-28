@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.14
+// @version         0.1.15
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -1710,6 +1710,21 @@ void ForgetHandle(InstanceHandle handle) {
     }
 }
 
+// Measures the button list again and hands the grip fresh hit areas. A
+// layout pass can report a list that is still being built (after a reload,
+// say), and nothing may lay it out again for a long time.
+void WINAPI RepublishForCurrentThread(PVOID) {
+    try {
+        for (size_t i = 0; i < g_tracked.size(); i++) {
+            if (g_tracked[i].kind == ElementKind::Repeater) {
+                ArrangeRows(g_tracked[i]);
+            }
+        }
+    } catch (...) {
+        Wh_Log(L"Republish error %08X", winrt::to_hresult());
+    }
+}
+
 // Re-applies the current settings to everything tracked on this thread.
 void WINAPI ApplyAllForCurrentThread(PVOID) {
     try {
@@ -2353,6 +2368,9 @@ bool g_dragTaskbarAtBottom;
 bool g_gripHover;
 // Grip thread only. When the current grip window was made.
 ULONGLONG g_gripCreatedTick;
+// Grip thread only. Set when a grip window is made, so its first layout is
+// measured again even when no new one comes.
+bool g_recheckForNewWindow;
 // Grip thread only. The Start area of the window region, in window
 // coordinates, empty when there is none. g_startPress is set while the left
 // button went down there, g_startWasOpen when Start was open at that moment.
@@ -2754,8 +2772,27 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             SetTimer(hWnd, 1, kGripTimerMs, nullptr);
             return 0;
 
-        case WM_TIMER:
-            if (!g_dragging && GetTickCount64() >= g_gripPassUntil) {
+        case WM_TIMER: {
+            ULONGLONG now = GetTickCount64();
+            // A new layout, or a new grip window, is measured again 1.5 and
+            // 5 seconds later. What those checks change doesn't start new
+            // ones.
+            static ULONG seenVersion = ~0UL;
+            static ULONGLONG recheckAt[2]{};
+            if (g_hitAreasVersion != seenVersion || g_recheckForNewWindow) {
+                g_recheckForNewWindow = false;
+                seenVersion = g_hitAreasVersion;
+                recheckAt[0] = now + 1500;
+                recheckAt[1] = now + 5000;
+            }
+            for (auto& at : recheckAt) {
+                if (at && now >= at && !g_dragging && !g_unloading) {
+                    at = 0;
+                    RunOnTrackedThreads(RepublishForCurrentThread);
+                    seenVersion = g_hitAreasVersion;
+                }
+            }
+            if (!g_dragging && now >= g_gripPassUntil) {
                 UpdateGripWindowPosition(hWnd);
             }
             if (ULONGLONG due = g_dumpDueTick;
@@ -2764,6 +2801,7 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 RunOnTrackedThreads(DumpForCurrentThread);
             }
             return 0;
+        }
 
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
@@ -3015,6 +3053,7 @@ DWORD WINAPI GripThreadProc(void*) {
         Wh_Log(L"Grip window created");
         g_regionVersion = ~0UL;
         g_gripCreatedTick = GetTickCount64();
+        g_recheckForNewWindow = true;
         g_gripWnd = hWnd;
         // StopGrip sets the event before it reads g_gripWnd. This thread sets
         // g_gripWnd before it reads the event. So one of the two always sees
