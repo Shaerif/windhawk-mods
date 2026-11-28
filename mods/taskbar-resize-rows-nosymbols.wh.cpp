@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.16
+// @version         0.1.17
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -895,7 +895,11 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
                     child.TransformToVisual(frame).TransformPoint({0, 0});
                 startSpan = {pos.X, pos.X + child.ActualWidth()};
             }
-            if (!areas.startZone && IsStartButton(child)) {
+            // After a reload the list can hold a stale Start item with no
+            // width next to the real one. Only a Start item with a width
+            // marks the Start column.
+            if (!areas.startZone && IsStartButton(child) &&
+                child.ActualWidth() >= 8) {
                 auto pos =
                     child.TransformToVisual(frame).TransformPoint({0, 0});
                 double bottom = pos.Y + child.ActualHeight();
