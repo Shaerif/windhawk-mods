@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.9
+// @version         0.1.10
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -27,15 +27,19 @@ published PDB files for a new taskbar build.
   sizes the taskbar window, so the window follows.
 - An invisible grip inside the top edge of the taskbar lets you drag the
   taskbar taller or shorter in whole rows. The row count is remembered. The
-  grip draws nothing. The mouse cursor turns into a resize arrow over it.
+  grip draws nothing. The mouse cursor turns into a resize arrow over it. It
+  only sits where the top edge has no button, Start, search box or
+  notification area under it, so it can't take a click meant for one of them.
+  If no free space is left on that edge, it's a 2 px line along the very top.
 - "Wrap taskbar buttons into rows" is on by default. The taskbar buttons keep
-  their size and flow into the rows, so a taller taskbar holds more apps. The
-  first row is the one next to the screen edge, so on a bottom taskbar Start
-  stays in the bottom left corner and a click in that corner opens it. The
+  their size and flow into the rows, so a taller taskbar holds more apps. Rows
+  fill from the top, and Start is the first button of the first row. The rows
+  under it start to the right of Start, so the Start column stays empty under
+  the Start button, and a click anywhere in that column opens Start. The
   notification area icons wrap into the same number of rows. The clock, Wi-Fi,
   sound and battery don't change. On builds that put the notification area
-  inside the button list (29712 does), it stays one row high next to the
-  screen edge, because Windows cuts off anything taller there. It's
+  inside the button list (29712 does), it stays one row high at the right end
+  of the first row, because Windows cuts off anything taller there. It's
   experimental.
 
 ## Limits
@@ -126,6 +130,7 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
@@ -586,10 +591,28 @@ void SetDoubleIfDifferent(wux::FrameworkElement const& element,
     g_selfSetting = false;
 }
 
-// Set from the grip thread whenever it reads the taskbar position. The first
-// row goes next to the screen edge, so on a bottom taskbar the Start button
-// keeps the bottom left corner.
-std::atomic<bool> g_taskbarAtBottom{true};
+// What the grip window needs to know about the primary taskbar layout. The
+// XAML thread writes it, the grip thread reads it. Units are XAML pixels
+// (100% scaling) relative to the taskbar window.
+struct HitAreas {
+    bool valid = false;
+    double frameX = 0;
+    double frameY = 0;
+    double frameWidth = 0;
+    // Spans of the top row that no button, Start, search box or notification
+    // area covers. The drag grip only goes there.
+    std::vector<std::pair<double, double>> gaps;
+    // The empty part of the Start column under the Start button, when the
+    // taskbar has more than one row. A click there opens Start.
+    bool startZone = false;
+    double startLeft = 0;
+    double startRight = 0;
+    double startTop = 0;
+    double startBottom = 0;
+};
+std::mutex g_hitAreasMutex;
+HitAreas g_hitAreas;
+std::atomic<ULONG> g_hitAreasVersion{0};
 
 // Set when the notification area turns out to be an item of the button list
 // (seen on build 29712). The list gives each item one row of height and clips
@@ -777,19 +800,164 @@ wux::FrameworkElement FindTrayFrameInItem(wux::FrameworkElement const& item) {
     return nullptr;
 }
 
+bool IsStartButton(wux::FrameworkElement const& element) {
+    try {
+        if (wux::Automation::AutomationProperties::GetAutomationId(element) ==
+            L"StartButton") {
+            return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+// True on the thread that runs the XAML of the primary taskbar. Only that
+// taskbar has a grip. Looked up again every two seconds.
+bool IsPrimaryTaskbarThread() {
+    static thread_local ULONGLONG checkedAt = 0;
+    static thread_local bool result = false;
+    ULONGLONG now = GetTickCount64();
+    if (checkedAt && now - checkedAt < 2000) {
+        return result;
+    }
+    checkedAt = now;
+    result = false;
+    if (HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd()) {
+        // On build 29712 the content bridge leaves Shell_TrayWnd once Start
+        // has been opened. The XAML runs on the taskbar window thread there.
+        HWND hBridge = FindWindowEx(
+            hTaskbarWnd, nullptr,
+            L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
+        result = GetWindowThreadProcessId(hBridge ? hBridge : hTaskbarWnd,
+                                          nullptr) == GetCurrentThreadId();
+    }
+    return result;
+}
+
+// Hands the grip thread the free parts of the top row and the empty part of
+// the Start column. trayFrame is the notification area when it's an item of
+// the button list, otherwise it's looked up next to the frame.
+void PublishHitAreas(wux::FrameworkElement const& repeater,
+                     wux::FrameworkElement const& frame,
+                     wux::FrameworkElement trayFrame) {
+    if (!IsPrimaryTaskbarThread()) {
+        return;
+    }
+    HitAreas areas;
+    try {
+        auto origin = frame.TransformToVisual(nullptr).TransformPoint({0, 0});
+        areas.frameX = origin.X;
+        areas.frameY = origin.Y;
+        areas.frameWidth = frame.ActualWidth();
+        double frameHeight = frame.ActualHeight();
+        double rowHeight = g_settings.rowHeight;
+
+        std::vector<std::pair<double, double>> used;
+        auto addUsed = [&](wux::FrameworkElement const& element) {
+            double width = element.ActualWidth();
+            double height = element.ActualHeight();
+            if (!(width > 0) || !(height > 0)) {
+                return;
+            }
+            auto pos = element.TransformToVisual(frame).TransformPoint({0, 0});
+            // Only what reaches into the top row matters for the grip.
+            if (pos.Y >= rowHeight / 2 || pos.Y + height <= 0) {
+                return;
+            }
+            used.emplace_back(pos.X, pos.X + width);
+        };
+
+        int count = wuxm::VisualTreeHelper::GetChildrenCount(repeater);
+        for (int i = 0; i < count; i++) {
+            auto child = wuxm::VisualTreeHelper::GetChild(repeater, i)
+                             .try_as<wux::FrameworkElement>();
+            if (!child || child.Visibility() != wux::Visibility::Visible) {
+                continue;
+            }
+            addUsed(child);
+            if (!areas.startZone && IsStartButton(child)) {
+                auto pos =
+                    child.TransformToVisual(frame).TransformPoint({0, 0});
+                double bottom = pos.Y + child.ActualHeight();
+                if (pos.Y < rowHeight / 2 && frameHeight - bottom >= 4) {
+                    areas.startZone = true;
+                    areas.startLeft = pos.X;
+                    areas.startRight = pos.X + child.ActualWidth();
+                    areas.startTop = bottom;
+                    areas.startBottom = frameHeight;
+                }
+            }
+        }
+        if (!trayFrame) {
+            trayFrame = FindTrayFrameNear(frame);
+        }
+        if (trayFrame) {
+            addUsed(trayFrame);
+        }
+
+        std::sort(used.begin(), used.end());
+        double x = 0;
+        for (auto const& span : used) {
+            if (span.first - x >= 4) {
+                areas.gaps.emplace_back(x, std::min(span.first,
+                                                    areas.frameWidth));
+            }
+            x = std::max(x, span.second);
+            if (x >= areas.frameWidth) {
+                break;
+            }
+        }
+        if (areas.frameWidth - x >= 4) {
+            areas.gaps.emplace_back(x, areas.frameWidth);
+        }
+        areas.valid = areas.frameWidth > 0;
+    } catch (...) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_hitAreasMutex);
+    auto same = [](HitAreas const& a, HitAreas const& b) {
+        auto close = [](double p, double q) { return std::fabs(p - q) < 0.5; };
+        if (a.valid != b.valid || a.startZone != b.startZone ||
+            a.gaps.size() != b.gaps.size() || !close(a.frameX, b.frameX) ||
+            !close(a.frameY, b.frameY) || !close(a.frameWidth, b.frameWidth) ||
+            !close(a.startLeft, b.startLeft) ||
+            !close(a.startRight, b.startRight) ||
+            !close(a.startTop, b.startTop) ||
+            !close(a.startBottom, b.startBottom)) {
+            return false;
+        }
+        for (size_t i = 0; i < a.gaps.size(); i++) {
+            if (!close(a.gaps[i].first, b.gaps[i].first) ||
+                !close(a.gaps[i].second, b.gaps[i].second)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!same(g_hitAreas, areas)) {
+        g_hitAreas = std::move(areas);
+        g_hitAreasVersion++;
+    }
+}
+
 void ArrangeRows(TrackedElement& entry) {
     auto repeater = entry.element.get();
     if (!repeater) {
         return;
     }
 
+    auto frame = FindFrameAncestor(repeater);
+
     int rows = g_effectiveRows;
     if (g_unloading || !g_settings.multirowLayout || rows <= 1) {
         UndoRows(entry);
+        if (frame && !g_unloading) {
+            PublishHitAreas(repeater, frame, nullptr);
+        }
         return;
     }
 
-    auto frame = FindFrameAncestor(repeater);
     if (!frame) {
         return;
     }
@@ -909,10 +1077,10 @@ void ArrangeRows(TrackedElement& entry) {
                     .TransformPoint({0, 0})
                     .Y;
             double right = frameWidth - repeaterLeft;
-            int place = g_taskbarAtBottom ? rows - 1 : 0;
+            // The first row, with Start and the first buttons.
             SetRowOffset(trayItem.element,
                          right - (trayItem.slot.X + trayItem.slot.Width),
-                         place * rowHeight - trayTop);
+                         -trayTop);
             double width = right - trayItem.slot.Width;
             if (width > 50 && width < rowWidth) {
                 rowWidth = width;
@@ -925,6 +1093,15 @@ void ArrangeRows(TrackedElement& entry) {
         return a.slot.X < b.slot.X;
     });
 
+    // Rows fill from the top, Start first. The rows under the first one start
+    // after the Start button, so the Start column holds nothing but Start and
+    // a click anywhere in it can open Start (the grip window does that part).
+    double indent = 0;
+    if (!items.empty() && IsStartButton(items[0].element) &&
+        items[0].slot.Width < rowWidth / 2) {
+        indent = items[0].slot.Width;
+    }
+
     double x = 0;
     int row = 0;
     // Space left empty at the end of each full row, because the next button
@@ -933,12 +1110,13 @@ void ArrangeRows(TrackedElement& entry) {
     std::vector<int> perRow(rows + 1, 0);
     for (auto& item : items) {
         double width = item.slot.Width;
-        if (x > 0 && x + width > rowWidth + 0.5) {
+        double rowStart = row == 0 ? 0 : indent;
+        if (x > rowStart && x + width > rowWidth + 0.5) {
             if (row + 1 < rows) {
                 rowEndGaps += rowWidth - x;
             }
             row++;
-            x = 0;
+            x = indent;
         }
         if (row >= rows) {
             // More buttons than rows can hold, leave the rest where Windows
@@ -947,9 +1125,7 @@ void ArrangeRows(TrackedElement& entry) {
             perRow[rows]++;
             continue;
         }
-        // Row 0 is the one next to the screen edge.
-        int place = g_taskbarAtBottom ? rows - 1 - row : row;
-        SetRowOffset(item.element, x - item.slot.X, place * rowHeight);
+        SetRowOffset(item.element, x - item.slot.X, row * rowHeight);
         perRow[row]++;
         x += width;
     }
@@ -961,7 +1137,7 @@ void ArrangeRows(TrackedElement& entry) {
     // layout loop.
     // Windows keeps the part of the list under the notification area free,
     // so the list gets the extra rows on top of its one row width.
-    double extraWidth = (rows - 1) * rowWidth - rowEndGaps;
+    double extraWidth = (rows - 1) * (rowWidth - indent) - rowEndGaps;
     double wantedRight = std::min(0.0, -extraWidth);
     wux::Thickness margin = repeater.Margin();
     if (std::fabs(margin.Right - wantedRight) > 1) {
@@ -998,6 +1174,8 @@ void ArrangeRows(TrackedElement& entry) {
         lastSummary = summary;
         LogLine(L"%s", summary.c_str());
     }
+
+    PublishHitAreas(repeater, frame, trayFrame);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2095,10 +2273,16 @@ void ApplyRowsEverywhere(bool forceRecalc = false) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Phase 3: the drag grip. A thin topmost strip inside the edge of the taskbar
-// that faces the desktop. It never draws anything: alpha 1 on a black
-// background, set once when the window is created. Dragging it changes the row
-// count in whole rows. All coordinates are physical pixels.
+// Phase 3: the drag grip. An invisible window over the taskbar, cut down by a
+// window region to two kinds of area:
+// - thin strips inside the edge that faces the desktop, only where that edge
+//   has no button, Start, search box or notification area under it. Dragging
+//   a strip changes the row count in whole rows.
+// - the empty part of the Start column under the Start button, when the
+//   taskbar has more than one row. A click there opens Start.
+// It never draws anything: alpha 1 on a black background, set once when the
+// window is created. The taskbar owns it, so it always stays above the
+// taskbar. All coordinates are physical pixels.
 
 // Alpha 1 keeps the window invisible but still lets it take mouse input.
 // Alpha 0 would make it click-through.
@@ -2126,6 +2310,16 @@ int g_dragStartY;
 int g_dragStartRows;
 bool g_dragTaskbarAtBottom;
 bool g_gripHover;
+// Grip thread only. The Start area of the window region, in window
+// coordinates, empty when there is none. g_startPress is set while the left
+// button went down there, g_startWasOpen when Start was open at that moment.
+RECT g_startRect;
+bool g_startPress;
+bool g_startWasOpen;
+// The region last applied: hit areas version, window size and DPI.
+ULONG g_regionVersion = ~0UL;
+SIZE g_regionSize;
+UINT g_regionDpi;
 
 struct TaskbarPlacement {
     HWND hWnd = nullptr;
@@ -2154,7 +2348,6 @@ bool GetTaskbarPlacement(TaskbarPlacement* placement) {
     placement->atBottom =
         rect.bottom >= monitorInfo.rcMonitor.bottom - 1 ||
         rect.top > (monitorInfo.rcMonitor.top + monitorInfo.rcMonitor.bottom) / 2;
-    g_taskbarAtBottom = placement->atBottom;
     placement->dpi = GetDpiForWindow(hTaskbarWnd);
     if (!placement->dpi) {
         placement->dpi = 96;
@@ -2238,8 +2431,149 @@ bool IsGripAboveTaskbar(HWND hGripWnd, HWND hTaskbarWnd) {
     return false;
 }
 
+// Builds the window region from the hit areas the XAML thread published, when
+// they, the taskbar size or the DPI changed. Returns false when the region is
+// empty.
+bool ApplyGripRegion(HWND hGripWnd, TaskbarPlacement const& placement) {
+    static bool regionEmpty = true;
+    RECT const& r = placement.rect;
+    SIZE size{r.right - r.left, r.bottom - r.top};
+    ULONG version = g_hitAreasVersion;
+    if (version == g_regionVersion && size.cx == g_regionSize.cx &&
+        size.cy == g_regionSize.cy && placement.dpi == g_regionDpi) {
+        return !regionEmpty;
+    }
+    // The layout passes in between can report buttons half way to their
+    // place, for a moment. New hit areas only count once they've stayed the
+    // same for kGripSettleMs. The first region of a window is built at once.
+    static ULONG pendingVersion = 0;
+    static ULONGLONG pendingSince = 0;
+    ULONGLONG now = GetTickCount64();
+    if (g_regionVersion != ~0UL && version != g_regionVersion) {
+        if (version != pendingVersion) {
+            pendingVersion = version;
+            pendingSince = now;
+            return !regionEmpty;
+        }
+        if (now - pendingSince < kGripSettleMs) {
+            return !regionEmpty;
+        }
+    }
+    HitAreas areas;
+    {
+        std::lock_guard<std::mutex> lock(g_hitAreasMutex);
+        areas = g_hitAreas;
+    }
+
+    double scale = placement.dpi / 96.0;
+    auto px = [scale](double value) {
+        return static_cast<int>(std::lround(value * scale));
+    };
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (!region) {
+        return !regionEmpty;
+    }
+    bool empty = true;
+    auto add = [&](int left, int top, int right, int bottom) {
+        left = std::max(left, 0);
+        top = std::max(top, 0);
+        right = std::min(right, static_cast<int>(size.cx));
+        bottom = std::min(bottom, static_cast<int>(size.cy));
+        if (right <= left || bottom <= top) {
+            return;
+        }
+        if (HRGN part = CreateRectRgn(left, top, right, bottom)) {
+            CombineRgn(region, region, part, RGN_OR);
+            DeleteObject(part);
+            empty = false;
+        }
+    };
+
+    std::wstring summary;
+    if (g_settings.edgeResizeEnabled) {
+        int grip = MulDiv(g_settings.edgeResizeGripPixels, placement.dpi, 96);
+        int top = placement.atBottom ? 0 : size.cy - grip;
+        // The gaps are measured on the first row, which is the edge that
+        // faces the desktop only on a bottom taskbar.
+        if (!areas.valid || !placement.atBottom) {
+            add(0, top, size.cx, top + grip);
+            summary = L"grip full width";
+        } else {
+            int total = 0;
+            for (auto const& gap : areas.gaps) {
+                int left = px(areas.frameX + gap.first);
+                int right = px(areas.frameX + gap.second);
+                add(left, top, right, top + grip);
+                total += std::max(0, right - left);
+                summary += L" " + std::to_wstring(left) + L"-" +
+                           std::to_wstring(right);
+            }
+            // No free space left on the edge: keep a 2 px line so the
+            // taskbar can still be resized.
+            if (total < MulDiv(16, placement.dpi, 96)) {
+                int thin = std::max(1, MulDiv(2, placement.dpi, 96));
+                add(0, 0, size.cx, thin);
+                summary += L" plus a full width 2 px line";
+            }
+            summary = L"grip over gaps" + summary;
+        }
+    }
+
+    SetRectEmpty(&g_startRect);
+    if (areas.valid && areas.startZone) {
+        RECT start{px(areas.frameX + areas.startLeft),
+                   px(areas.frameY + areas.startTop),
+                   px(areas.frameX + areas.startRight),
+                   px(areas.frameY + areas.startBottom)};
+        add(start.left, start.top, start.right, start.bottom);
+        RECT bounds{0, 0, size.cx, size.cy};
+        IntersectRect(&g_startRect, &start, &bounds);
+        summary += L", Start area " + std::to_wstring(g_startRect.left) + L"," +
+                   std::to_wstring(g_startRect.top) + L"," +
+                   std::to_wstring(g_startRect.right) + L"," +
+                   std::to_wstring(g_startRect.bottom);
+    }
+
+    // The system owns the region after this call.
+    SetWindowRgn(hGripWnd, region, TRUE);
+    g_regionVersion = version;
+    g_regionSize = size;
+    g_regionDpi = placement.dpi;
+    regionEmpty = empty;
+    LogLine(L"Grip region for %dx%d: %s", size.cx, size.cy,
+            empty ? L"empty" : summary.c_str());
+    return !empty;
+}
+
+// True when Start (or Search, which hosts Start on some builds) is the
+// foreground window.
+bool IsStartForeground() {
+    HWND foreground = GetForegroundWindow();
+    DWORD processId = 0;
+    if (!foreground || !GetWindowThreadProcessId(foreground, &processId)) {
+        return false;
+    }
+    HANDLE process =
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) {
+        return false;
+    }
+    WCHAR path[MAX_PATH];
+    DWORD length = ARRAYSIZE(path);
+    bool result = false;
+    if (QueryFullProcessImageName(process, 0, path, &length)) {
+        PCWSTR name = wcsrchr(path, L'\\');
+        name = name ? name + 1 : path;
+        result = _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
+                 _wcsicmp(name, L"SearchHost.exe") == 0;
+    }
+    CloseHandle(process);
+    return result;
+}
+
 void UpdateGripWindowPosition(HWND hGripWnd) {
-    if (g_unloading || !g_settings.edgeResizeEnabled) {
+    if (g_unloading ||
+        (!g_settings.edgeResizeEnabled && !g_settings.multirowLayout)) {
         SetGripState(hGripWnd, false, L"disabled");
         return;
     }
@@ -2293,12 +2627,15 @@ void UpdateGripWindowPosition(HWND hGripWnd) {
         return;
     }
 
-    // The grip sits inside the taskbar, on its top edge for a bottom taskbar.
-    // SetWindowPos only runs when something changed: the place, the
-    // visibility, or the z-order against the taskbar. Raising is rate limited.
-    int grip = MulDiv(g_settings.edgeResizeGripPixels, placement.dpi, 96);
-    int top = placement.atBottom ? r.top : r.bottom - grip;
-    RECT wanted{r.left, top, r.right, top + grip};
+    // The window covers the whole taskbar and its region leaves only the grip
+    // strips and the Start area. SetWindowPos only runs when something
+    // changed: the place, the visibility, or the z-order against the taskbar.
+    // Raising is rate limited.
+    if (!ApplyGripRegion(hGripWnd, placement)) {
+        SetGripState(hGripWnd, false, L"nothing to cover");
+        return;
+    }
+    RECT wanted = r;
     RECT current{};
     GetWindowRect(hGripWnd, &current);
     bool samePlace = EqualRect(&current, &wanted) != FALSE;
@@ -2320,7 +2657,8 @@ void UpdateGripWindowPosition(HWND hGripWnd) {
             flags |= SWP_NOZORDER;
         }
         SetWindowPos(hGripWnd, HWND_TOPMOST, wanted.left, wanted.top,
-                     wanted.right - wanted.left, grip, flags);
+                     wanted.right - wanted.left, wanted.bottom - wanted.top,
+                     flags);
         LogLine(L"Grip placed at %d,%d,%d,%d (moved %d, was hidden %d, "
                 L"raised %d)",
                 wanted.left, wanted.top, wanted.right, wanted.bottom,
@@ -2367,11 +2705,26 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
 
-        case WM_SETCURSOR:
-            SetCursor(LoadCursor(nullptr, IDC_SIZENS));
+        case WM_SETCURSOR: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hWnd, &pt);
+            bool start = PtInRect(&g_startRect, pt) && !g_dragging;
+            SetCursor(LoadCursor(nullptr, start ? IDC_ARROW : IDC_SIZENS));
             return TRUE;
+        }
 
         case WM_LBUTTONDOWN: {
+            POINT client{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (PtInRect(&g_startRect, client)) {
+                // Start opens on the button release, as it does on the Start
+                // button. A click while Start is open only closes it, and the
+                // click itself already did that.
+                g_startPress = true;
+                g_startWasOpen = IsStartForeground();
+                SetCapture(hWnd);
+                return 0;
+            }
             POINT pt{};
             GetCursorPos(&pt);
             TaskbarPlacement placement;
@@ -2391,6 +2744,9 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_MOUSEMOVE: {
+            if (g_startPress) {
+                return 0;
+            }
             if (!g_dragging) {
                 // Proves the grip gets mouse input. Logged once per hover.
                 if (!g_gripHover) {
@@ -2436,11 +2792,33 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_LBUTTONUP:
+            if (g_startPress) {
+                g_startPress = false;
+                if (GetCapture() == hWnd) {
+                    ReleaseCapture();
+                }
+                POINT client{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                bool inside = PtInRect(&g_startRect, client) != FALSE;
+                Wh_Log(L"Click under Start at %d,%d, inside %d, Start was "
+                       L"open %d",
+                       client.x, client.y, inside, g_startWasOpen);
+                if (inside && !g_startWasOpen) {
+                    // SC_TASKLIST sent to the taskbar opens Start.
+                    if (HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd()) {
+                        PostMessage(hTaskbarWnd, WM_SYSCOMMAND, SC_TASKLIST,
+                                    0);
+                    }
+                }
+                return 0;
+            }
             Wh_Log(L"Mouse up");
             FinishDrag(hWnd, L"button up");
             return 0;
 
         case WM_CAPTURECHANGED:
+            if (g_startPress && reinterpret_cast<HWND>(lParam) != hWnd) {
+                g_startPress = false;
+            }
             if (g_dragging && reinterpret_cast<HWND>(lParam) != hWnd) {
                 FinishDrag(hWnd, L"capture lost");
             }
@@ -2496,41 +2874,61 @@ DWORD WINAPI GripThreadProc(void*) {
     wc.lpszClassName = L"WindhawkTaskbarRowsGrip";
     RegisterClass(&wc);
 
-    HWND hWnd = CreateWindowEx(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-        wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
-        wc.hInstance, nullptr);
-    if (!hWnd) {
-        Wh_Log(L"Grip window creation failed %u", GetLastError());
-        UnregisterClass(wc.lpszClassName, wc.hInstance);
-        return 0;
+    for (;;) {
+        // The taskbar owns the window. An owned window always stays above its
+        // owner, so the taskbar can't cover it. On build 29712 the taskbar
+        // goes above every other topmost window once Start has been opened.
+        HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+        HWND hWnd = CreateWindowEx(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, hTaskbarWnd, nullptr,
+            wc.hInstance, nullptr);
+        if (!hWnd) {
+            Wh_Log(L"Grip window creation failed %u", GetLastError());
+            break;
+        }
+
+        // Set once here and never changed afterwards.
+        SetLayeredWindowAttributes(hWnd, 0, kGripAlpha, LWA_ALPHA);
+        Wh_Log(L"Grip window created");
+        g_regionVersion = ~0UL;
+        g_gripWnd = hWnd;
+        // StopGrip sets the event before it reads g_gripWnd. This thread sets
+        // g_gripWnd before it reads the event. So one of the two always sees
+        // the other, and a stop that arrived during startup isn't lost.
+        if (WaitForSingleObject(g_gripStopEvent, 0) == WAIT_OBJECT_0) {
+            PostMessage(hWnd, WM_CLOSE, 0, 0);
+        }
+        UpdateGripWindowPosition(hWnd);
+
+        MSG msg;
+        while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+        g_gripWnd = nullptr;
+
+        // The window also goes away with its owner, when explorer makes a
+        // new taskbar window. Then a new grip is made for the new taskbar.
+        if (WaitForSingleObject(g_gripStopEvent, 0) != WAIT_TIMEOUT ||
+            !WaitForTaskbarProcess()) {
+            break;
+        }
+        Wh_Log(L"Grip window closed with its taskbar, making a new one");
     }
 
-    // Set once here and never changed afterwards.
-    SetLayeredWindowAttributes(hWnd, 0, kGripAlpha, LWA_ALPHA);
-    Wh_Log(L"Grip window created");
-    g_gripWnd = hWnd;
-    // StopGrip sets the event before it reads g_gripWnd. This thread sets
-    // g_gripWnd before it reads the event. So one of the two always sees the
-    // other, and a stop that arrived during startup isn't lost.
-    if (WaitForSingleObject(g_gripStopEvent, 0) == WAIT_OBJECT_0) {
-        PostMessage(hWnd, WM_CLOSE, 0, 0);
-    }
-    UpdateGripWindowPosition(hWnd);
-
-    MSG msg;
-    while (GetMessage(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessage(&msg);
-    }
-
-    g_gripWnd = nullptr;
     UnregisterClass(wc.lpszClassName, wc.hInstance);
     return 0;
 }
 
+// The grip window also holds the Start area, so it runs when either feature
+// is on.
+bool NeedGripWindow() {
+    return g_settings.edgeResizeEnabled || g_settings.multirowLayout;
+}
+
 void StartGrip() {
-    if (g_gripThread || !g_settings.edgeResizeEnabled) {
+    if (g_gripThread || !NeedGripWindow()) {
         return;
     }
     g_gripStopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
@@ -2855,7 +3253,10 @@ void Wh_ModSettingsChanged() {
             g_settings.rows.load(), g_effectiveRows.load(),
             g_settings.multirowLayout.load(), g_settings.rowHeight.load());
 
-    if (g_settings.edgeResizeEnabled) {
+    // The grip size or the grip switch may have changed, so the grip window
+    // builds its region again.
+    g_hitAreasVersion++;
+    if (NeedGripWindow()) {
         StartGrip();
     } else {
         StopGrip();
