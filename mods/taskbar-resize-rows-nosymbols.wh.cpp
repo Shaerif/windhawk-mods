@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.18
+// @version         0.1.19
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -472,6 +472,8 @@ thread_local std::deque<TrackedElement> g_tracked;
 thread_local std::vector<RowTransform> g_rowTransforms;
 thread_local bool g_selfSetting = false;
 thread_local bool g_inArrangeRows = false;
+// For the debug log: what started the current rows pass.
+thread_local PCWSTR g_passReason = L"layout";
 
 std::mutex g_threadsMutex;
 std::vector<DWORD> g_trackedThreads;
@@ -924,6 +926,7 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
         return;
     }
     HitAreas areas;
+    std::wstring startItems;
     try {
         auto origin = frame.TransformToVisual(nullptr).TransformPoint({0, 0});
         areas.frameX = origin.X;
@@ -962,6 +965,16 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
                 continue;
             }
             addUsed(child);
+            if (g_settings.debugLog && IsStartButton(child)) {
+                auto pos =
+                    child.TransformToVisual(frame).TransformPoint({0, 0});
+                WCHAR item[96];
+                _snwprintf(item, ARRAYSIZE(item) - 1, L" [%.0f,%.0f %.0fx%.0f]",
+                           pos.X, pos.Y, child.ActualWidth(),
+                           child.ActualHeight());
+                item[ARRAYSIZE(item) - 1] = L'\0';
+                startItems += item;
+            }
             // Right after a reload Start can report a width of 0 or 1 for a
             // moment. That layout isn't finished, so it doesn't count.
             if (!startSeen && IsStartButton(child) &&
@@ -992,10 +1005,21 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
         // Start can be missing from it for a moment. A layout without Start
         // would put a grip gap over the Start button, so it isn't handed on.
         if (!startSeen) {
+            if (g_settings.debugLog) {
+                LogLine(L"Hit areas skipped (%s): no Start with a width,"
+                        L" Start items%s, %d children",
+                        g_passReason, startItems.c_str(), count);
+            }
             return;
         }
         if (!trayFrame) {
             trayFrame = FindTrayFrameNear(frame);
+        }
+        if (g_settings.debugLog && trayFrame) {
+            auto trayPos =
+                trayFrame.TransformToVisual(frame).TransformPoint({0, 0});
+            startItems += L", tray " + std::to_wstring(lround(trayPos.X)) +
+                          L"+" + std::to_wstring(lround(trayFrame.ActualWidth()));
         }
         if (trayFrame) {
             addUsed(trayFrame);
@@ -1057,8 +1081,25 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
         return true;
     };
     if (!same(g_hitAreas, areas)) {
+        if (g_settings.debugLog) {
+            LogLine(L"Hit areas v%u (%s): frame %.0f at %.0f,%.0f, Start"
+                    L" items%s, %zu top gaps",
+                    g_hitAreasVersion.load() + 1, g_passReason,
+                    areas.frameWidth, areas.frameX, areas.frameY,
+                    startItems.c_str(), areas.gaps.size());
+        }
         g_hitAreas = std::move(areas);
         g_hitAreasVersion++;
+    }
+}
+
+// Debug log only, and only when the text differs from the last one, since
+// layout passes repeat often.
+void LogPassStop(PCWSTR text) {
+    static thread_local std::wstring last;
+    if (g_settings.debugLog && last != text) {
+        last = text;
+        LogLine(L"Rows pass (%s) stopped: %s", g_passReason, text);
     }
 }
 
@@ -1087,6 +1128,7 @@ void ArrangeRows(TrackedElement& entry) {
     if (entry.baseWidth > 0 && std::fabs(frameWidth - entry.baseFrameWidth) > 1) {
         // The taskbar changed width. Measure the one row width again from the
         // original margin on the next pass.
+        LogPassStop(L"taskbar width changed");
         UndoRows(entry);
         return;
     }
@@ -1099,6 +1141,7 @@ void ArrangeRows(TrackedElement& entry) {
         wux::Thickness margin = repeater.Margin();
         double width = slot.Width - margin.Left - margin.Right;
         if (!(width > 50)) {
+            LogPassStop(L"button list has no width yet");
             return;
         }
         entry.baseWidth = width;
@@ -1299,6 +1342,14 @@ void ArrangeRows(TrackedElement& entry) {
         }
         if (changes < 8) {
             changes++;
+            if (g_settings.debugLog) {
+                LogLine(L"List margin %.0f -> %.0f: row width %.0f, end gaps"
+                        L" %.0f, first row extra %.0f, %zu items, widest %.0f,"
+                        L" first slot x %.0f, left over %d",
+                        margin.Right, wantedRight, rowWidth, rowEndGaps,
+                        firstRowExtra, items.size(), widest,
+                        items.empty() ? 0.0 : items[0].slot.X, perRow[rows]);
+            }
             margin.Right = wantedRight;
             g_selfSetting = true;
             repeater.Margin(margin);
@@ -1737,6 +1788,7 @@ void ForgetHandle(InstanceHandle handle) {
 // layout pass can report a list that is still being built (after a reload,
 // say), and nothing may lay it out again for a long time.
 void WINAPI RepublishForCurrentThread(PVOID) {
+    g_passReason = L"re-measure";
     try {
         for (size_t i = 0; i < g_tracked.size(); i++) {
             if (g_tracked[i].kind == ElementKind::Repeater) {
@@ -1746,6 +1798,7 @@ void WINAPI RepublishForCurrentThread(PVOID) {
     } catch (...) {
         Wh_Log(L"Republish error %08X", winrt::to_hresult());
     }
+    g_passReason = L"layout";
 }
 
 // Re-applies the current settings to everything tracked on this thread.
@@ -2371,6 +2424,10 @@ constexpr ULONGLONG kGripSettleMs = 300;
 // fight on every tick.
 constexpr ULONGLONG kGripRaiseGapMs = 1000;
 constexpr UINT kGripTimerMs = 100;
+// New hit areas are measured a second time this much later, and up to this
+// many times while each measurement differs from the one before.
+constexpr ULONGLONG kConfirmDelayMs = 250;
+constexpr int kConfirmTries = 8;
 // How long a new grip window waits for the first hit areas from the XAML
 // thread before it uses a grip across the whole top edge.
 constexpr ULONGLONG kGripFirstAreasWaitMs = 5000;
@@ -2407,6 +2464,9 @@ bool g_rightPress;
 ULONGLONG g_gripPassUntil;
 // The region last applied: hit areas version, window size and DPI.
 ULONG g_regionVersion = ~0UL;
+// Grip thread only. The newest hit areas version that a second measurement
+// a moment later gave again. Only such a version becomes a region.
+ULONG g_confirmedVersion = ~0UL;
 SIZE g_regionSize;
 UINT g_regionDpi;
 
@@ -2532,24 +2592,17 @@ bool ApplyGripRegion(HWND hGripWnd, TaskbarPlacement const& placement) {
         size.cy == g_regionSize.cy && placement.dpi == g_regionDpi) {
         return !regionEmpty;
     }
-    // The layout passes in between can report buttons half way to their
-    // place, for a moment. New hit areas only count once they've stayed the
-    // same for kGripSettleMs. That goes for the first region of a window too:
-    // until it's built the window stays hidden, so it never covers Start or
-    // a button with a region from a half built layout.
+    // A layout pass can report buttons half way to their place, and it can
+    // run while buttons move and leave hit areas that the next measurement
+    // doesn't give again (seen after a click opened or closed a window: a
+    // grip over the clock for 1.5 s). So new hit areas only count once the
+    // timer measured them a second time and got the same. That goes for the
+    // first region of a window too: until it's built the window stays
+    // hidden, so it never covers Start or a button with a half built layout.
     bool first = g_regionVersion == ~0UL;
-    static ULONG pendingVersion = ~0UL;
-    static ULONGLONG pendingSince = 0;
     ULONGLONG now = GetTickCount64();
-    if (version != g_regionVersion) {
-        if (version != pendingVersion) {
-            pendingVersion = version;
-            pendingSince = now;
-            return first ? false : !regionEmpty;
-        }
-        if (now - pendingSince < kGripSettleMs) {
-            return first ? false : !regionEmpty;
-        }
+    if (version != g_regionVersion && version != g_confirmedVersion) {
+        return first ? false : !regionEmpty;
     }
     HitAreas areas;
     {
@@ -2797,22 +2850,44 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_TIMER: {
             ULONGLONG now = GetTickCount64();
-            // A new layout, or a new grip window, is measured again 1.5 and
-            // 5 seconds later. What those checks change doesn't start new
-            // ones.
+            // New hit areas are measured again kConfirmDelayMs later. When
+            // that gives the same, they're confirmed and the grip may use
+            // them. When not, the new result waits for its own check, up to
+            // kConfirmTries times. A new layout, or a new grip window, is
+            // also measured again 1.5 and 5 seconds later.
             static ULONG seenVersion = ~0UL;
+            static ULONGLONG confirmAt = 0;
+            static int confirmTries = 0;
             static ULONGLONG recheckAt[2]{};
             if (g_hitAreasVersion != seenVersion || g_recheckForNewWindow) {
                 g_recheckForNewWindow = false;
                 seenVersion = g_hitAreasVersion;
+                confirmAt = now + kConfirmDelayMs;
+                confirmTries = 0;
                 recheckAt[0] = now + 1500;
                 recheckAt[1] = now + 5000;
+            }
+            if (confirmAt && now >= confirmAt && !g_dragging && !g_unloading) {
+                RunOnTrackedThreads(RepublishForCurrentThread);
+                ULONG measured = g_hitAreasVersion;
+                if (measured == seenVersion || ++confirmTries >= kConfirmTries) {
+                    g_confirmedVersion = measured;
+                    seenVersion = measured;
+                    confirmAt = 0;
+                } else {
+                    seenVersion = measured;
+                    confirmAt = now + kConfirmDelayMs;
+                }
             }
             for (auto& at : recheckAt) {
                 if (at && now >= at && !g_dragging && !g_unloading) {
                     at = 0;
                     RunOnTrackedThreads(RepublishForCurrentThread);
-                    seenVersion = g_hitAreasVersion;
+                    if (g_hitAreasVersion != seenVersion) {
+                        seenVersion = g_hitAreasVersion;
+                        confirmAt = now + kConfirmDelayMs;
+                        confirmTries = 0;
+                    }
                 }
             }
             if (!g_dragging && now >= g_gripPassUntil) {
