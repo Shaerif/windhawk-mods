@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.8
+// @version         0.1.9
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -30,8 +30,13 @@ published PDB files for a new taskbar build.
   grip draws nothing. The mouse cursor turns into a resize arrow over it.
 - "Wrap taskbar buttons into rows" is on by default. The taskbar buttons keep
   their size and flow into the rows, so a taller taskbar holds more apps. The
+  first row is the one next to the screen edge, so on a bottom taskbar Start
+  stays in the bottom left corner and a click in that corner opens it. The
   notification area icons wrap into the same number of rows. The clock, Wi-Fi,
-  sound and battery don't change. It's experimental.
+  sound and battery don't change. On builds that put the notification area
+  inside the button list (29712 does), it stays one row high next to the
+  screen edge, because Windows cuts off anything taller there. It's
+  experimental.
 
 ## Limits
 - The drag grip is for the primary taskbar, and only while it's horizontal.
@@ -581,6 +586,20 @@ void SetDoubleIfDifferent(wux::FrameworkElement const& element,
     g_selfSetting = false;
 }
 
+// Set from the grip thread whenever it reads the taskbar position. The first
+// row goes next to the screen edge, so on a bottom taskbar the Start button
+// keeps the bottom left corner.
+std::atomic<bool> g_taskbarAtBottom{true};
+
+// Set when the notification area turns out to be an item of the button list
+// (seen on build 29712). The list gives each item one row of height and clips
+// anything taller, so there the notification area stays one row high.
+std::atomic<bool> g_trayInList{false};
+
+bool TrayRowsOn() {
+    return g_settings.multirowLayout && g_effectiveRows > 1 && !g_trayInList;
+}
+
 void ApplyHeight(TrackedElement& entry) {
     auto element = entry.element.get();
     if (!element) {
@@ -591,7 +610,7 @@ void ApplyHeight(TrackedElement& entry) {
     auto heightProperty = wux::FrameworkElement::HeightProperty();
     auto maxHeightProperty = wux::FrameworkElement::MaxHeightProperty();
 
-    bool trayRowsOn = g_settings.multirowLayout && g_effectiveRows > 1;
+    bool trayRowsOn = TrayRowsOn();
     if (!IsResizeActive() || (entry.trayParent && !trayRowsOn)) {
         RestoreSaved(entry, element);
         return;
@@ -730,6 +749,34 @@ wux::FrameworkElement FindTrayFrameNear(wux::FrameworkElement const& frame) {
     return nullptr;
 }
 
+void ApplyTrayRows(TrackedElement& entry);
+
+// On some builds (seen on 29712) the notification area is an item of the
+// button list instead of a sibling of it. Returns its SystemTrayFrame when the
+// list item holds it.
+wux::FrameworkElement FindTrayFrameInItem(wux::FrameworkElement const& item) {
+    if (ClassNameOf(item) != L"Taskbar.TaskbarExtensionElement") {
+        return nullptr;
+    }
+    std::vector<std::pair<wux::DependencyObject, int>> queue;
+    queue.emplace_back(item, 0);
+    for (size_t i = 0; i < queue.size(); i++) {
+        auto node = queue[i].first;
+        int depth = queue[i].second;
+        int count = wuxm::VisualTreeHelper::GetChildrenCount(node);
+        for (int c = 0; c < count; c++) {
+            auto child = wuxm::VisualTreeHelper::GetChild(node, c);
+            if (ClassNameOf(child) == L"SystemTray.SystemTrayFrame") {
+                return child.try_as<wux::FrameworkElement>();
+            }
+            if (depth < 3) {
+                queue.emplace_back(child, depth + 1);
+            }
+        }
+    }
+    return nullptr;
+}
+
 void ArrangeRows(TrackedElement& entry) {
     auto repeater = entry.element.get();
     if (!repeater) {
@@ -811,6 +858,8 @@ void ArrangeRows(TrackedElement& entry) {
         wf::Rect slot;
     };
     std::vector<Item> items;
+    Item trayItem;
+    wux::FrameworkElement trayFrame{nullptr};
     int count = wuxm::VisualTreeHelper::GetChildrenCount(repeater);
     for (int i = 0; i < count; i++) {
         auto child = wuxm::VisualTreeHelper::GetChild(repeater, i)
@@ -825,7 +874,51 @@ void ArrangeRows(TrackedElement& entry) {
             SetRowOffset(child, 0, 0);
             continue;
         }
+        if (!trayFrame) {
+            if (auto tray = FindTrayFrameInItem(child)) {
+                trayFrame = tray;
+                trayItem = {child, slot};
+                continue;
+            }
+        }
         items.push_back({child, slot});
+    }
+
+    // A notification area inside the list isn't a button. It keeps the right
+    // end of the taskbar at full height, and the rows end where it starts.
+    // Without this it was packed in after the last button and its taller
+    // frame stuck out above the taskbar, which hid the clock.
+    if (trayFrame) {
+        if (!g_trayInList.exchange(true)) {
+            // Put the tray icon list and its parents back to one row.
+            LogLine(L"Notification area is inside the button list, it stays "
+                    L"one row high");
+            for (size_t i = 0; i < g_tracked.size(); i++) {
+                if (g_tracked[i].kind == ElementKind::TrayItems) {
+                    ApplyTrayRows(g_tracked[i]);
+                } else if (g_tracked[i].trayParent) {
+                    ApplyHeight(g_tracked[i]);
+                }
+            }
+        }
+        try {
+            double repeaterLeft =
+                repeater.TransformToVisual(frame).TransformPoint({0, 0}).X;
+            double trayTop =
+                trayFrame.TransformToVisual(trayItem.element)
+                    .TransformPoint({0, 0})
+                    .Y;
+            double right = frameWidth - repeaterLeft;
+            int place = g_taskbarAtBottom ? rows - 1 : 0;
+            SetRowOffset(trayItem.element,
+                         right - (trayItem.slot.X + trayItem.slot.Width),
+                         place * rowHeight - trayTop);
+            double width = right - trayItem.slot.Width;
+            if (width > 50 && width < rowWidth) {
+                rowWidth = width;
+            }
+        } catch (...) {
+        }
     }
 
     std::sort(items.begin(), items.end(), [](Item const& a, Item const& b) {
@@ -854,7 +947,9 @@ void ArrangeRows(TrackedElement& entry) {
             perRow[rows]++;
             continue;
         }
-        SetRowOffset(item.element, x - item.slot.X, row * rowHeight);
+        // Row 0 is the one next to the screen edge.
+        int place = g_taskbarAtBottom ? rows - 1 - row : row;
+        SetRowOffset(item.element, x - item.slot.X, place * rowHeight);
         perRow[row]++;
         x += width;
     }
@@ -1031,7 +1126,7 @@ void ApplyTrayRows(TrackedElement& entry) {
     }
 
     int rows = g_effectiveRows;
-    if (g_unloading || !g_settings.multirowLayout || rows <= 1) {
+    if (g_unloading || !TrayRowsOn()) {
         if (entry.rowsApplied) {
             RestoreSaved(entry, element);
             entry.rowsApplied = false;
@@ -1088,7 +1183,7 @@ void ApplyTrayRows(TrackedElement& entry) {
 }
 
 void ApplyTrayHost(TrackedElement& entry) {
-    if (g_unloading || !g_settings.multirowLayout || g_effectiveRows <= 1) {
+    if (g_unloading || !TrayRowsOn()) {
         return;
     }
     auto host = entry.element.get();
@@ -2059,6 +2154,7 @@ bool GetTaskbarPlacement(TaskbarPlacement* placement) {
     placement->atBottom =
         rect.bottom >= monitorInfo.rcMonitor.bottom - 1 ||
         rect.top > (monitorInfo.rcMonitor.top + monitorInfo.rcMonitor.bottom) / 2;
+    g_taskbarAtBottom = placement->atBottom;
     placement->dpi = GetDpiForWindow(hTaskbarWnd);
     if (!placement->dpi) {
         placement->dpi = 96;
