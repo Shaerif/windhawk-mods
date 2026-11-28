@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.7
+// @version         0.1.8
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -125,6 +125,7 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
@@ -298,6 +299,40 @@ HWND GetTaskbarUiWnd() {
     return FindWindowEx(hTaskbarWnd, nullptr,
                         L"Windows.UI.Composition.DesktopWindowContentBridge",
                         nullptr);
+}
+
+// True on a thread that runs the XAML of a taskbar: the thread of the
+// DesktopWindowContentBridge child of Shell_TrayWnd or of a
+// Shell_SecondaryTrayWnd in this process.
+bool IsTaskbarXamlThread() {
+    struct Param {
+        DWORD threadId;
+        bool found;
+    } param{GetCurrentThreadId(), false};
+    EnumWindows(
+        [](HWND hWnd, LPARAM lParam) -> BOOL {
+            auto& param = *reinterpret_cast<Param*>(lParam);
+            DWORD processId = 0;
+            WCHAR className[32];
+            if (!GetWindowThreadProcessId(hWnd, &processId) ||
+                processId != GetCurrentProcessId() ||
+                !GetClassName(hWnd, className, ARRAYSIZE(className)) ||
+                (_wcsicmp(className, L"Shell_TrayWnd") != 0 &&
+                 _wcsicmp(className, L"Shell_SecondaryTrayWnd") != 0)) {
+                return TRUE;
+            }
+            HWND hBridge = FindWindowEx(
+                hWnd, nullptr,
+                L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
+            if (hBridge &&
+                GetWindowThreadProcessId(hBridge, nullptr) == param.threadId) {
+                param.found = true;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&param));
+    return param.found;
 }
 
 using RunFromWindowThreadProc_t = void(WINAPI*)(PVOID parameter);
@@ -1468,6 +1503,23 @@ void OnElementAdded(InstanceHandle handle,
 // while AdviseVisualTreeChange reads the setting.
 thread_local bool g_reportCompositionDiagAsDisabled;
 
+// XamlDiagnostics implements this interface too, xamlom.h doesn't declare it.
+// UnregisterInstance closes the runtime object the diagnostics cache for a
+// handle. Same declaration as in the Styler.
+static constexpr GUID IID_IXamlDiagnosticsTestHooks = {
+    0x735941a2,
+    0x3ee3,
+    0x495a,
+    {0x8d, 0xa9, 0x97, 0x26, 0x27, 0x00, 0x30, 0x75}};
+
+struct IXamlDiagnosticsTestHooks : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE
+    UnregisterInstance(InstanceHandle handle) = 0;
+    virtual HRESULT STDMETHODCALLTYPE
+    TryGetDispatcherQueueForObject(InstanceHandle handle,
+                                   void** dispatcherQueue) = 0;
+};
+
 class VisualTreeWatcher
     : public winrt::implements<VisualTreeWatcher,
                                IVisualTreeServiceCallback2,
@@ -1475,8 +1527,14 @@ class VisualTreeWatcher
    public:
     VisualTreeWatcher(winrt::com_ptr<IUnknown> site);
     void UnadviseVisualTreeChange();
+    std::vector<DWORD> GetCallbackThreadIds();
+    winrt::com_ptr<IXamlDiagnosticsTestHooks> TestHooks() {
+        return m_testHooks;
+    }
 
    private:
+    void RecordCallbackThread();
+
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(
         ParentChildRelation relation,
         VisualElement element,
@@ -1487,12 +1545,160 @@ class VisualTreeWatcher
                           LPCWSTR context) noexcept override;
 
     winrt::com_ptr<IXamlDiagnostics> m_xamlDiagnostics = nullptr;
+    winrt::com_ptr<IXamlDiagnosticsTestHooks> m_testHooks = nullptr;
+
+    // Every thread XAML called the watcher on. Task View, Alt+Tab and Snap
+    // run XAML on threads of their own, so there can be more than the taskbar.
+    std::mutex m_callbackThreadIdsMutex;
+    std::vector<DWORD> m_callbackThreadIds;
 };
 
+// Read by the UI threads while the thread that injects or unloads the mod
+// replaces it.
 winrt::com_ptr<VisualTreeWatcher> g_visualTreeWatcher;
+SRWLOCK g_visualTreeWatcherLock = SRWLOCK_INIT;
+
+// Hands back the previous watcher, so that it's unadvised and released outside
+// the lock. Both can wait on the UI threads.
+winrt::com_ptr<VisualTreeWatcher> ExchangeVisualTreeWatcher(
+    winrt::com_ptr<VisualTreeWatcher> watcher) {
+    AcquireSRWLockExclusive(&g_visualTreeWatcherLock);
+    std::swap(g_visualTreeWatcher, watcher);
+    ReleaseSRWLockExclusive(&g_visualTreeWatcherLock);
+    return watcher;
+}
+
+winrt::com_ptr<VisualTreeWatcher> GetVisualTreeWatcher() {
+    AcquireSRWLockShared(&g_visualTreeWatcherLock);
+    auto watcher = g_visualTreeWatcher;
+    ReleaseSRWLockShared(&g_visualTreeWatcherLock);
+    return watcher;
+}
+
+// The diagnostics keep a runtime object for every element they report, and so
+// hold it, until UnregisterInstance is called for its handle. The Styler hands
+// every reference back, this does the same. Without it the references stayed
+// behind when the mod was turned off, also those of the Task View and Alt+Tab
+// threads, and the next AdviseVisualTreeChange (the mod turned on again, or
+// Windhawk reloading its mods) crashed explorer in Windows.UI.Xaml.dll with
+// 0xc000027b. Start, the taskbar and the open windows went away with it.
+//
+// Reports arrive from inside XAML's own tree walks, and a release there would
+// re-enter the diagnostics while the tree changes. So the handles are queued
+// per thread and released from a one-shot dispatcher timer once the reports
+// stop for kDiagReleaseDelayMs. Handles of elements the mod tracks are kept
+// until the mod unloads.
+constexpr ULONGLONG kDiagReleaseDelayMs = 500;
+thread_local std::vector<InstanceHandle> g_diagReleasePending;
+thread_local std::vector<InstanceHandle> g_diagReleaseHeld;
+thread_local winrt::Windows::System::DispatcherQueueTimer g_diagReleaseTimer{
+    nullptr};
+thread_local winrt::event_token g_diagReleaseTimerToken{};
+thread_local ULONGLONG g_diagReleaseLastQueueTick = 0;
+
+TrackedElement* FindTracked(InstanceHandle handle);
+
+void FlushDiagReleases(IXamlDiagnosticsTestHooks* testHooks, bool final) {
+    auto pending = std::move(g_diagReleasePending);
+    g_diagReleasePending.clear();
+    // Held handles go through the check again, so an element the mod stopped
+    // tracking (it left the tree) is released too.
+    pending.insert(pending.end(), g_diagReleaseHeld.begin(),
+                   g_diagReleaseHeld.end());
+    g_diagReleaseHeld.clear();
+    std::sort(pending.begin(), pending.end());
+    pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+    for (InstanceHandle handle : pending) {
+        if (!final && FindTracked(handle)) {
+            if (std::find(g_diagReleaseHeld.begin(), g_diagReleaseHeld.end(),
+                          handle) == g_diagReleaseHeld.end()) {
+                g_diagReleaseHeld.push_back(handle);
+            }
+            continue;
+        }
+        if (testHooks) {
+            testHooks->UnregisterInstance(handle);
+        }
+    }
+}
+
+void ArmDiagReleaseTimer(ULONGLONG delay);
+
+void OnDiagReleaseTimer() {
+    if (g_unloading) {
+        return;
+    }
+    ULONGLONG elapsed = GetTickCount64() - g_diagReleaseLastQueueTick;
+    if (elapsed < kDiagReleaseDelayMs) {
+        ArmDiagReleaseTimer(kDiagReleaseDelayMs - elapsed);
+        return;
+    }
+    if (auto watcher = GetVisualTreeWatcher()) {
+        FlushDiagReleases(watcher->TestHooks().get(), /*final=*/false);
+    }
+}
+
+void ArmDiagReleaseTimer(ULONGLONG delay) {
+    try {
+        if (!g_diagReleaseTimer) {
+            auto queue =
+                winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+            if (!queue) {
+                // Releasing from inside a report isn't safe, so without a
+                // dispatcher the references are kept until the mod unloads.
+                return;
+            }
+            g_diagReleaseTimer = queue.CreateTimer();
+            g_diagReleaseTimer.IsRepeating(false);
+            g_diagReleaseTimerToken = g_diagReleaseTimer.Tick(
+                [](winrt::Windows::System::DispatcherQueueTimer const&,
+                   wf::IInspectable const&) { OnDiagReleaseTimer(); });
+        }
+        g_diagReleaseTimer.Interval(std::chrono::milliseconds{delay});
+        g_diagReleaseTimer.Start();
+    } catch (...) {
+        Wh_Log(L"Release timer error %08X", winrt::to_hresult());
+    }
+}
+
+void QueueDiagRelease(InstanceHandle handle) {
+    if (!handle) {
+        return;
+    }
+    g_diagReleasePending.push_back(handle);
+    g_diagReleaseLastQueueTick = GetTickCount64();
+    if (g_diagReleaseTimer && g_diagReleaseTimer.IsRunning()) {
+        return;
+    }
+    ArmDiagReleaseTimer(kDiagReleaseDelayMs);
+}
+
+// Runs on each thread the watcher was called on, after the unadvise: stops the
+// timer, so it can't call into the unloaded module, and hands back every
+// reference that's left, the held ones too.
+void WINAPI FinalDiagReleaseForCurrentThread(PVOID testHooks) {
+    if (g_diagReleaseTimer) {
+        try {
+            g_diagReleaseTimer.Stop();
+            g_diagReleaseTimer.Tick(g_diagReleaseTimerToken);
+        } catch (...) {
+        }
+        g_diagReleaseTimer = nullptr;
+        g_diagReleaseTimerToken = {};
+    }
+    FlushDiagReleases(static_cast<IXamlDiagnosticsTestHooks*>(testHooks),
+                      /*final=*/true);
+}
 
 VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> site)
     : m_xamlDiagnostics(site.as<IXamlDiagnostics>()) {
+    HRESULT hooksResult = m_xamlDiagnostics->QueryInterface(
+        IID_IXamlDiagnosticsTestHooks, m_testHooks.put_void());
+    if (FAILED(hooksResult)) {
+        LogLine(L"IXamlDiagnosticsTestHooks unavailable %08X, element "
+                L"references are kept",
+                hooksResult);
+    }
     // Calling AdviseVisualTreeChange from this thread can hang, the Styler
     // calls it from a new thread for that reason.
     HANDLE thread = CreateThread(
@@ -1525,12 +1731,36 @@ void VisualTreeWatcher::UnadviseVisualTreeChange() {
     }
 }
 
-HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation,
+std::vector<DWORD> VisualTreeWatcher::GetCallbackThreadIds() {
+    std::lock_guard<std::mutex> lock(m_callbackThreadIdsMutex);
+    return m_callbackThreadIds;
+}
+
+void VisualTreeWatcher::RecordCallbackThread() {
+    DWORD threadId = GetCurrentThreadId();
+    std::lock_guard<std::mutex> lock(m_callbackThreadIdsMutex);
+    if (std::find(m_callbackThreadIds.begin(), m_callbackThreadIds.end(),
+                  threadId) == m_callbackThreadIds.end()) {
+        m_callbackThreadIds.push_back(threadId);
+    }
+}
+
+HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation,
                                               VisualElement element,
                                               VisualMutationType mutationType)
 try {
+    RecordCallbackThread();
+
     if (g_unloading) {
         return S_OK;
+    }
+
+    // Every reported element on every thread, see QueueDiagRelease.
+    if (mutationType == Add) {
+        QueueDiagRelease(element.Handle);
+        QueueDiagRelease(relation.Parent);
+    } else if (mutationType == Remove) {
+        QueueDiagRelease(element.Handle);
     }
 
     if (mutationType == Add) {
@@ -1546,6 +1776,13 @@ try {
                            name == L"NotificationAreaIcons" ||
                            (name == L"Icon" && g_settings.iconSize > 0);
         if (!interesting) {
+            return S_OK;
+        }
+
+        // Task View, Alt+Tab and Snap run XAML on threads of their own and
+        // have elements named RootGrid or Icon too. The mod leaves those
+        // threads alone, as the Styler skips threads it didn't set up.
+        if (!IsTaskbarXamlThread()) {
             return S_OK;
         }
 
@@ -1587,15 +1824,16 @@ class TaskbarRowsTAP : public winrt::implements<TaskbarRowsTAP,
                                                 winrt::non_agile> {
    public:
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override try {
-        if (g_visualTreeWatcher) {
-            g_visualTreeWatcher->UnadviseVisualTreeChange();
-            g_visualTreeWatcher = nullptr;
+        // Only one watcher at a time.
+        if (auto previous = ExchangeVisualTreeWatcher(nullptr)) {
+            previous->UnadviseVisualTreeChange();
         }
         site.copy_from(pUnkSite);
         if (site) {
             // InitializeXamlDiagnosticsEx loaded this dll once more.
             FreeLibrary(GetCurrentModuleHandle());
-            g_visualTreeWatcher = winrt::make_self<VisualTreeWatcher>(site);
+            ExchangeVisualTreeWatcher(
+                winrt::make_self<VisualTreeWatcher>(site));
         }
         return S_OK;
     } catch (...) {
@@ -2419,6 +2657,48 @@ void Wh_ModAfterInit() {
     StartGrip();
 }
 
+// Any window of the thread. EnumThreadWindows doesn't report message-only
+// windows, so those are looked through when it finds none.
+HWND FindAnyWindowOrMessageWindowOfThread(DWORD threadId) {
+    if (HWND hWnd = FindAnyWindowOfThread(threadId)) {
+        return hWnd;
+    }
+    HWND hWnd = nullptr;
+    while ((hWnd = FindWindowEx(HWND_MESSAGE, hWnd, nullptr, nullptr))) {
+        if (GetWindowThreadProcessId(hWnd, nullptr) == threadId) {
+            return hWnd;
+        }
+    }
+    return nullptr;
+}
+
+// Same order as the Styler. XAML calls the watcher without holding a
+// reference, so a thread it called can still be inside a call after the
+// unadvise. A thread that has processed a message sent after the unadvise is
+// past any such call. The watcher can hold the last reference to the
+// diagnostics, so it's released only after that.
+void ReleaseUnadvisedVisualTreeWatcher(
+    winrt::com_ptr<VisualTreeWatcher> watcher) {
+    if (!watcher) {
+        return;
+    }
+    for (DWORD threadId : watcher->GetCallbackThreadIds()) {
+        if (threadId == GetCurrentThreadId()) {
+            continue;
+        }
+        HWND hWnd = FindAnyWindowOrMessageWindowOfThread(threadId);
+        // The id may have been reused by a thread of another process.
+        DWORD processId = 0;
+        if (!hWnd || !GetWindowThreadProcessId(hWnd, &processId) ||
+            processId != GetCurrentProcessId()) {
+            Wh_Log(L"No window to wait on for thread %u", threadId);
+            continue;
+        }
+        SendMessageTimeout(hWnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 5000,
+                           nullptr);
+    }
+}
+
 void Wh_ModBeforeUninit() {
     Wh_Log(L">");
     g_unloading = true;
@@ -2431,12 +2711,31 @@ void Wh_ModUninit() {
     g_unloading = true;
     StopGrip();
 
-    if (g_visualTreeWatcher) {
-        g_visualTreeWatcher->UnadviseVisualTreeChange();
-        g_visualTreeWatcher = nullptr;
+    auto unadvisedWatcher = ExchangeVisualTreeWatcher(nullptr);
+    if (unadvisedWatcher) {
+        unadvisedWatcher->UnadviseVisualTreeChange();
     }
 
     RunOnTrackedThreads(RestoreAllForCurrentThread);
+
+    // Hands back the diagnostics' element references on every thread the
+    // watcher was called on, before the watcher and with it the diagnostics
+    // are released.
+    if (unadvisedWatcher) {
+        auto testHooks = unadvisedWatcher->TestHooks();
+        for (DWORD threadId : unadvisedWatcher->GetCallbackThreadIds()) {
+            HWND hWnd = FindAnyWindowOrMessageWindowOfThread(threadId);
+            DWORD processId = 0;
+            if (!hWnd || !GetWindowThreadProcessId(hWnd, &processId) ||
+                processId != GetCurrentProcessId()) {
+                continue;
+            }
+            RunFromWindowThread(hWnd, FinalDiagReleaseForCurrentThread,
+                                testHooks.get());
+        }
+    }
+
+    ReleaseUnadvisedVisualTreeWatcher(std::move(unadvisedWatcher));
 
     HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
     if (hTaskbarWnd) {
