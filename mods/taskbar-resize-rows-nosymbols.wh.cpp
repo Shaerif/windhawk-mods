@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.12
+// @version         0.1.13
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -603,6 +603,9 @@ struct HitAreas {
     // Spans of the top row that no button, Start, search box or notification
     // area covers. The drag grip only goes there.
     std::vector<std::pair<double, double>> gaps;
+    // The same for the last row. On a top taskbar the grip sits on the
+    // bottom edge, next to the last row, so it only goes there.
+    std::vector<std::pair<double, double>> lastGaps;
     // The empty part of the Start column under the Start button, when the
     // taskbar has more than one row. A click there opens Start.
     bool startZone = false;
@@ -854,6 +857,7 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
         double rowHeight = g_settings.rowHeight;
 
         std::vector<std::pair<double, double>> used;
+        std::vector<std::pair<double, double>> usedLast;
         auto addUsed = [&](wux::FrameworkElement const& element) {
             double width = element.ActualWidth();
             double height = element.ActualHeight();
@@ -861,11 +865,15 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
                 return;
             }
             auto pos = element.TransformToVisual(frame).TransformPoint({0, 0});
-            // Only what reaches into the top row matters for the grip.
-            if (pos.Y >= rowHeight / 2 || pos.Y + height <= 0) {
-                return;
+            // Only what reaches into the top row or the last row matters for
+            // the grip.
+            if (pos.Y < rowHeight / 2 && pos.Y + height > 0) {
+                used.emplace_back(pos.X, pos.X + width);
             }
-            used.emplace_back(pos.X, pos.X + width);
+            if (pos.Y + height > frameHeight - rowHeight / 2 &&
+                pos.Y < frameHeight) {
+                usedLast.emplace_back(pos.X, pos.X + width);
+            }
         };
 
         bool startSeen = false;
@@ -905,22 +913,31 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
         if (trayFrame) {
             addUsed(trayFrame);
         }
+        // The Start column reaches the last row and belongs to Start.
+        if (areas.startZone) {
+            usedLast.emplace_back(areas.startLeft, areas.startRight);
+        }
 
-        std::sort(used.begin(), used.end());
-        double x = 0;
-        for (auto const& span : used) {
-            if (span.first - x >= 4) {
-                areas.gaps.emplace_back(x, std::min(span.first,
-                                                    areas.frameWidth));
+        auto findGaps = [&](std::vector<std::pair<double, double>>& spans,
+                            std::vector<std::pair<double, double>>& gaps) {
+            std::sort(spans.begin(), spans.end());
+            double x = 0;
+            for (auto const& span : spans) {
+                if (span.first - x >= 4) {
+                    gaps.emplace_back(x, std::min(span.first,
+                                                  areas.frameWidth));
+                }
+                x = std::max(x, span.second);
+                if (x >= areas.frameWidth) {
+                    break;
+                }
             }
-            x = std::max(x, span.second);
-            if (x >= areas.frameWidth) {
-                break;
+            if (areas.frameWidth - x >= 4) {
+                gaps.emplace_back(x, areas.frameWidth);
             }
-        }
-        if (areas.frameWidth - x >= 4) {
-            areas.gaps.emplace_back(x, areas.frameWidth);
-        }
+        };
+        findGaps(used, areas.gaps);
+        findGaps(usedLast, areas.lastGaps);
         areas.valid = areas.frameWidth > 0;
     } catch (...) {
         return;
@@ -930,7 +947,8 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
     auto same = [](HitAreas const& a, HitAreas const& b) {
         auto close = [](double p, double q) { return std::fabs(p - q) < 0.5; };
         if (a.valid != b.valid || a.startZone != b.startZone ||
-            a.gaps.size() != b.gaps.size() || !close(a.frameX, b.frameX) ||
+            a.gaps.size() != b.gaps.size() ||
+            a.lastGaps.size() != b.lastGaps.size() || !close(a.frameX, b.frameX) ||
             !close(a.frameY, b.frameY) || !close(a.frameWidth, b.frameWidth) ||
             !close(a.startLeft, b.startLeft) ||
             !close(a.startRight, b.startRight) ||
@@ -941,6 +959,12 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
         for (size_t i = 0; i < a.gaps.size(); i++) {
             if (!close(a.gaps[i].first, b.gaps[i].first) ||
                 !close(a.gaps[i].second, b.gaps[i].second)) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < a.lastGaps.size(); i++) {
+            if (!close(a.lastGaps[i].first, b.lastGaps[i].first) ||
+                !close(a.lastGaps[i].second, b.lastGaps[i].second)) {
                 return false;
             }
         }
@@ -2491,7 +2515,7 @@ bool ApplyGripRegion(HWND hGripWnd, TaskbarPlacement const& placement) {
     // Before the XAML thread has published anything the window waits, up to
     // kGripFirstAreasWaitMs after it was made. Only then does it fall back to
     // a grip across the whole edge, for layouts the mod can't read.
-    if (first && !areas.valid && placement.atBottom &&
+    if (first && !areas.valid &&
         now - g_gripCreatedTick < kGripFirstAreasWaitMs) {
         return false;
     }
@@ -2524,14 +2548,15 @@ bool ApplyGripRegion(HWND hGripWnd, TaskbarPlacement const& placement) {
     if (g_settings.edgeResizeEnabled) {
         int grip = MulDiv(g_settings.edgeResizeGripPixels, placement.dpi, 96);
         int top = placement.atBottom ? 0 : size.cy - grip;
-        // The gaps are measured on the first row, which is the edge that
-        // faces the desktop only on a bottom taskbar.
-        if (!areas.valid || !placement.atBottom) {
+        // The edge that faces the desktop is next to the first row on a
+        // bottom taskbar and next to the last row on a top taskbar.
+        if (!areas.valid) {
             add(0, top, size.cx, top + grip);
             summary = L"grip full width";
         } else {
             int total = 0;
-            for (auto const& gap : areas.gaps) {
+            for (auto const& gap :
+                 placement.atBottom ? areas.gaps : areas.lastGaps) {
                 int left = px(areas.frameX + gap.first);
                 int right = px(areas.frameX + gap.second);
                 add(left, top, right, top + grip);
@@ -2543,7 +2568,11 @@ bool ApplyGripRegion(HWND hGripWnd, TaskbarPlacement const& placement) {
             // taskbar can still be resized.
             if (total < MulDiv(16, placement.dpi, 96)) {
                 int thin = std::max(1, MulDiv(2, placement.dpi, 96));
-                add(0, 0, size.cx, thin);
+                if (placement.atBottom) {
+                    add(0, 0, size.cx, thin);
+                } else {
+                    add(0, size.cy - thin, size.cx, size.cy);
+                }
                 summary += L" plus a full width 2 px line";
             }
             summary = L"grip over gaps" + summary;
