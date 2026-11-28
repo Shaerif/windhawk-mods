@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.13
+// @version         0.1.14
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -877,6 +877,7 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
         };
 
         bool startSeen = false;
+        std::pair<double, double> startSpan{0, 0};
         int count = wuxm::VisualTreeHelper::GetChildrenCount(repeater);
         for (int i = 0; i < count; i++) {
             auto child = wuxm::VisualTreeHelper::GetChild(repeater, i)
@@ -887,6 +888,9 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
             addUsed(child);
             if (!startSeen && IsStartButton(child)) {
                 startSeen = true;
+                auto pos =
+                    child.TransformToVisual(frame).TransformPoint({0, 0});
+                startSpan = {pos.X, pos.X + child.ActualWidth()};
             }
             if (!areas.startZone && IsStartButton(child)) {
                 auto pos =
@@ -913,10 +917,9 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
         if (trayFrame) {
             addUsed(trayFrame);
         }
-        // The Start column reaches the last row and belongs to Start.
-        if (areas.startZone) {
-            usedLast.emplace_back(areas.startLeft, areas.startRight);
-        }
+        // The Start column reaches the last row and belongs to Start, also
+        // in the moments when Start isn't in its usual place.
+        usedLast.push_back(startSpan);
 
         auto findGaps = [&](std::vector<std::pair<double, double>>& spans,
                             std::vector<std::pair<double, double>>& gaps) {
