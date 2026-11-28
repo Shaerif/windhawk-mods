@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.10
+// @version         0.1.11
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -867,6 +867,7 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
             used.emplace_back(pos.X, pos.X + width);
         };
 
+        bool startSeen = false;
         int count = wuxm::VisualTreeHelper::GetChildrenCount(repeater);
         for (int i = 0; i < count; i++) {
             auto child = wuxm::VisualTreeHelper::GetChild(repeater, i)
@@ -875,6 +876,9 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
                 continue;
             }
             addUsed(child);
+            if (!startSeen && IsStartButton(child)) {
+                startSeen = true;
+            }
             if (!areas.startZone && IsStartButton(child)) {
                 auto pos =
                     child.TransformToVisual(frame).TransformPoint({0, 0});
@@ -887,6 +891,12 @@ void PublishHitAreas(wux::FrameworkElement const& repeater,
                     areas.startBottom = frameHeight;
                 }
             }
+        }
+        // Right after explorer starts the list is filled in steps, and
+        // Start can be missing from it for a moment. A layout without Start
+        // would put a grip gap over the Start button, so it isn't handed on.
+        if (!startSeen) {
+            return;
         }
         if (!trayFrame) {
             trayFrame = FindTrayFrameNear(frame);
@@ -2295,6 +2305,9 @@ constexpr ULONGLONG kGripSettleMs = 300;
 // fight on every tick.
 constexpr ULONGLONG kGripRaiseGapMs = 1000;
 constexpr UINT kGripTimerMs = 100;
+// How long a new grip window waits for the first hit areas from the XAML
+// thread before it uses a grip across the whole top edge.
+constexpr ULONGLONG kGripFirstAreasWaitMs = 5000;
 // How long a process without a taskbar window is watched before the grip
 // thread gives up: 240 checks, 500 ms apart, which is two minutes.
 constexpr int kGripRoleWaitChecks = 240;
@@ -2310,6 +2323,8 @@ int g_dragStartY;
 int g_dragStartRows;
 bool g_dragTaskbarAtBottom;
 bool g_gripHover;
+// Grip thread only. When the current grip window was made.
+ULONGLONG g_gripCreatedTick;
 // Grip thread only. The Start area of the window region, in window
 // coordinates, empty when there is none. g_startPress is set while the left
 // button went down there, g_startWasOpen when Start was open at that moment.
@@ -2445,24 +2460,34 @@ bool ApplyGripRegion(HWND hGripWnd, TaskbarPlacement const& placement) {
     }
     // The layout passes in between can report buttons half way to their
     // place, for a moment. New hit areas only count once they've stayed the
-    // same for kGripSettleMs. The first region of a window is built at once.
-    static ULONG pendingVersion = 0;
+    // same for kGripSettleMs. That goes for the first region of a window too:
+    // until it's built the window stays hidden, so it never covers Start or
+    // a button with a region from a half built layout.
+    bool first = g_regionVersion == ~0UL;
+    static ULONG pendingVersion = ~0UL;
     static ULONGLONG pendingSince = 0;
     ULONGLONG now = GetTickCount64();
-    if (g_regionVersion != ~0UL && version != g_regionVersion) {
+    if (version != g_regionVersion) {
         if (version != pendingVersion) {
             pendingVersion = version;
             pendingSince = now;
-            return !regionEmpty;
+            return first ? false : !regionEmpty;
         }
         if (now - pendingSince < kGripSettleMs) {
-            return !regionEmpty;
+            return first ? false : !regionEmpty;
         }
     }
     HitAreas areas;
     {
         std::lock_guard<std::mutex> lock(g_hitAreasMutex);
         areas = g_hitAreas;
+    }
+    // Before the XAML thread has published anything the window waits, up to
+    // kGripFirstAreasWaitMs after it was made. Only then does it fall back to
+    // a grip across the whole edge, for layouts the mod can't read.
+    if (first && !areas.valid && placement.atBottom &&
+        now - g_gripCreatedTick < kGripFirstAreasWaitMs) {
+        return false;
     }
 
     double scale = placement.dpi / 96.0;
@@ -2892,6 +2917,7 @@ DWORD WINAPI GripThreadProc(void*) {
         SetLayeredWindowAttributes(hWnd, 0, kGripAlpha, LWA_ALPHA);
         Wh_Log(L"Grip window created");
         g_regionVersion = ~0UL;
+        g_gripCreatedTick = GetTickCount64();
         g_gripWnd = hWnd;
         // StopGrip sets the event before it reads g_gripWnd. This thread sets
         // g_gripWnd before it reads the event. So one of the two always sees
