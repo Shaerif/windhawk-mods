@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.11
+// @version         0.1.12
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -35,7 +35,8 @@ published PDB files for a new taskbar build.
   their size and flow into the rows, so a taller taskbar holds more apps. Rows
   fill from the top, and Start is the first button of the first row. The rows
   under it start to the right of Start, so the Start column stays empty under
-  the Start button, and a click anywhere in that column opens Start. The
+  the Start button, and a click anywhere in that column opens Start. A
+  right-click there opens the Win+X menu, as on the Start button. The
   notification area icons wrap into the same number of rows. The clock, Wi-Fi,
   sound and battery don't change. On builds that put the notification area
   inside the button list (29712 does), it stays one row high at the right end
@@ -2331,6 +2332,11 @@ ULONGLONG g_gripCreatedTick;
 RECT g_startRect;
 bool g_startPress;
 bool g_startWasOpen;
+// Grip thread only. Set while the right button went down on the window.
+bool g_rightPress;
+// Grip thread only. While GetTickCount64 is below this, the grip stays hidden
+// so a right-click it passed on reaches the taskbar under it.
+ULONGLONG g_gripPassUntil;
 // The region last applied: hit areas version, window size and DPI.
 ULONG g_regionVersion = ~0UL;
 SIZE g_regionSize;
@@ -2717,7 +2723,7 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_TIMER:
-            if (!g_dragging) {
+            if (!g_dragging && GetTickCount64() >= g_gripPassUntil) {
                 UpdateGripWindowPosition(hWnd);
             }
             if (ULONGLONG due = g_dumpDueTick;
@@ -2816,6 +2822,62 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             g_gripHover = false;
             return 0;
 
+        case WM_RBUTTONDOWN:
+            if (!g_dragging && !g_startPress) {
+                g_rightPress = true;
+                SetCapture(hWnd);
+            }
+            return 0;
+
+        case WM_RBUTTONUP: {
+            if (!g_rightPress) {
+                return 0;
+            }
+            g_rightPress = false;
+            if (GetCapture() == hWnd) {
+                ReleaseCapture();
+            }
+            POINT client{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            RECT clientRect{};
+            GetClientRect(hWnd, &clientRect);
+            if (!PtInRect(&clientRect, client)) {
+                return 0;
+            }
+            if (PtInRect(&g_startRect, client)) {
+                // The Start column acts as the Start button, so a right-click
+                // there opens Start's own menu, as on the Start button.
+                Wh_Log(L"Right-click under Start at %d,%d, opening the Win+X "
+                       L"menu",
+                       client.x, client.y);
+                INPUT inputs[4]{};
+                for (auto& input : inputs) {
+                    input.type = INPUT_KEYBOARD;
+                }
+                inputs[0].ki.wVk = VK_LWIN;
+                inputs[1].ki.wVk = 'X';
+                inputs[2].ki.wVk = 'X';
+                inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+                inputs[3].ki.wVk = VK_LWIN;
+                inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(ARRAYSIZE(inputs), inputs, sizeof(INPUT));
+                return 0;
+            }
+            // A grip strip covers empty taskbar, where a right-click gives the
+            // taskbar menu. The grip steps aside and the click is sent again,
+            // so the taskbar gets it at the same spot.
+            Wh_Log(L"Right-click on the grip at %d,%d, passed to the taskbar",
+                   client.x, client.y);
+            g_gripPassUntil = GetTickCount64() + 700;
+            SetGripState(hWnd, false, L"passing a right-click on");
+            INPUT inputs[2]{};
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+            inputs[1].type = INPUT_MOUSE;
+            inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+            SendInput(ARRAYSIZE(inputs), inputs, sizeof(INPUT));
+            return 0;
+        }
+
         case WM_LBUTTONUP:
             if (g_startPress) {
                 g_startPress = false;
@@ -2843,6 +2905,9 @@ LRESULT CALLBACK GripWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_CAPTURECHANGED:
             if (g_startPress && reinterpret_cast<HWND>(lParam) != hWnd) {
                 g_startPress = false;
+            }
+            if (g_rightPress && reinterpret_cast<HWND>(lParam) != hWnd) {
+                g_rightPress = false;
             }
             if (g_dragging && reinterpret_cast<HWND>(lParam) != hWnd) {
                 FinishDrag(hWnd, L"capture lost");
