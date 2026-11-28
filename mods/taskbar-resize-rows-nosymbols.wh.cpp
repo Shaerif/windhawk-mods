@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.17
+// @version         0.1.18
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -33,15 +33,13 @@ published PDB files for a new taskbar build.
   If no free space is left on that edge, it's a 2 px line along the very top.
 - "Wrap taskbar buttons into rows" is on by default. The taskbar buttons keep
   their size and flow into the rows, so a taller taskbar holds more apps. Rows
-  fill from the top, and Start is the first button of the first row. The rows
-  under it start to the right of Start, so the Start column stays empty under
-  the Start button, and a click anywhere in that column opens Start. A
-  right-click there opens the Win+X menu, as on the Start button. The
-  notification area icons wrap into the same number of rows. The clock, Wi-Fi,
-  sound and battery don't change. On builds that put the notification area
-  inside the button list (29712 does), it stays one row high at the right end
-  of the first row, because Windows cuts off anything taller there. It's
-  experimental.
+  fill from the top and from the left, and each row runs up to a small gap
+  before the notification area. Start is as tall as the taskbar, with its icon
+  in the middle, and the rows under the first one start to the right of it.
+  A click anywhere on that tall Start button opens Start, and a right-click
+  opens the Win+X menu. The notification area, the clock and Show desktop
+  are as tall as the taskbar too. Their icons stay on one line in the middle,
+  so that area keeps the width it has at one row. It's experimental.
 
 ## Limits
 - The drag grip is for the primary taskbar, and only while it's horizontal.
@@ -95,7 +93,7 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
   $description: Icon size in pixels at 100% scaling. 0 keeps the Windows size.
 - MultirowLayout: true
   $name: Wrap taskbar buttons into rows (experimental)
-  $description: Moves taskbar buttons that don't fit on the first row to the rows below and wraps the notification area icons into the same rows. With it off, a taller taskbar stretches the buttons instead.
+  $description: Moves taskbar buttons that don't fit on the first row to the rows below. Start, the notification area and Show desktop then fill the full taskbar height. With it off, a taller taskbar stretches the buttons instead.
 - EdgeResizeEnabled: true
   $name: Drag the top edge to resize
 - EdgeResizeGripPixels: 8
@@ -452,17 +450,21 @@ struct TrackedElement {
     double baseWidth = 0;
     double baseFrameWidth = 0;
     bool rowsApplied = false;
-    // TrayItems only: rows and item size of the WrapGrid that was set.
-    int trayRows = 0;
-    double trayItemHeight = 0;
-    // Inner only: a notification area parent, sized only while the tray
-    // icons wrap into rows.
+    // Inner only: a notification area parent, sized only while the taskbar
+    // has more than one row.
     bool trayParent = false;
 };
 
+// A button the rows layout changed: moved into its row, given a one row
+// height, or both.
 struct RowTransform {
     winrt::weak_ref<wux::UIElement> element;
     wuxm::TranslateTransform transform{nullptr};
+    // The button got one row of height from the mod. The values it had
+    // before are put back when the rows go.
+    bool heightSet = false;
+    wf::IInspectable savedHeight{nullptr};
+    wf::IInspectable savedAlignment{nullptr};
 };
 
 // A deque keeps references valid when tracking adds entries during a pass.
@@ -618,13 +620,15 @@ std::mutex g_hitAreasMutex;
 HitAreas g_hitAreas;
 std::atomic<ULONG> g_hitAreasVersion{0};
 
-// Set when the notification area turns out to be an item of the button list
-// (seen on build 29712). The list gives each item one row of height and clips
-// anything taller, so there the notification area stays one row high.
-std::atomic<bool> g_trayInList{false};
+// Free space kept between the last button of a row and the notification area.
+constexpr double kTrayGap = 8;
 
-bool TrayRowsOn() {
-    return g_settings.multirowLayout && g_effectiveRows > 1 && !g_trayInList;
+// With more than one row the notification area, the clock and Show desktop
+// fill the whole taskbar height. The icons don't wrap, so the notification
+// area keeps the width it has at one row.
+bool TrayFullHeightOn() {
+    return !g_unloading && g_effectiveRows > 1 &&
+           TargetFrameHeight() != kDefaultFrameHeight;
 }
 
 void ApplyHeight(TrackedElement& entry) {
@@ -637,8 +641,7 @@ void ApplyHeight(TrackedElement& entry) {
     auto heightProperty = wux::FrameworkElement::HeightProperty();
     auto maxHeightProperty = wux::FrameworkElement::MaxHeightProperty();
 
-    bool trayRowsOn = TrayRowsOn();
-    if (!IsResizeActive() || (entry.trayParent && !trayRowsOn)) {
+    if (!IsResizeActive() || (entry.trayParent && !TrayFullHeightOn())) {
         RestoreSaved(entry, element);
         return;
     }
@@ -693,26 +696,47 @@ RowTransform* FindRowTransform(wux::UIElement const& element) {
     return nullptr;
 }
 
+RowTransform* AddRowItem(wux::UIElement const& element) {
+    if (RowTransform* item = FindRowTransform(element)) {
+        return item;
+    }
+    RowTransform created;
+    created.element = winrt::make_weak(element);
+    g_rowTransforms.push_back(std::move(created));
+    return &g_rowTransforms.back();
+}
+
+bool HasLocalValue(wux::DependencyObject const& element,
+                   wux::DependencyProperty const& property) {
+    auto local = element.ReadLocalValue(property);
+    return local && local != wux::DependencyProperty::UnsetValue();
+}
+
+void PutBackLocalValue(wux::DependencyObject const& element,
+                       wux::DependencyProperty const& property,
+                       wf::IInspectable const& saved) {
+    if (!saved || saved == wux::DependencyProperty::UnsetValue()) {
+        element.ClearValue(property);
+    } else {
+        element.SetValue(property, saved);
+    }
+}
+
 void SetRowOffset(wux::UIElement const& element, double dx, double dy) {
     RowTransform* item = FindRowTransform(element);
-    if (!item) {
+    if (!item || !item->transform) {
         if (dx == 0 && dy == 0) {
             return;
         }
         // The getter returns a default transform for every element, so only
         // a local value means Windows set its own transform here. Leave that
         // alone.
-        auto local =
-            element.ReadLocalValue(wux::UIElement::RenderTransformProperty());
-        if (local && local != wux::DependencyProperty::UnsetValue()) {
+        if (HasLocalValue(element, wux::UIElement::RenderTransformProperty())) {
             return;
         }
-        RowTransform created;
-        created.element = winrt::make_weak(element);
-        created.transform = wuxm::TranslateTransform();
-        element.RenderTransform(created.transform);
-        g_rowTransforms.push_back(std::move(created));
-        item = &g_rowTransforms.back();
+        item = AddRowItem(element);
+        item->transform = wuxm::TranslateTransform();
+        element.RenderTransform(item->transform);
     } else if (element.RenderTransform() != item->transform) {
         return;
     }
@@ -724,12 +748,64 @@ void SetRowOffset(wux::UIElement const& element, double dx, double dy) {
     }
 }
 
+// The button list is as tall as the taskbar, so Start and the notification
+// area can fill the whole height. Every other button keeps one row.
+void SetOneRowHeight(wux::FrameworkElement const& element, double rowHeight) {
+    RowTransform* item = FindRowTransform(element);
+    if (!item || !item->heightSet) {
+        auto height =
+            element.ReadLocalValue(wux::FrameworkElement::HeightProperty());
+        auto alignment = element.ReadLocalValue(
+            wux::FrameworkElement::VerticalAlignmentProperty());
+        // A bound value is Windows' own and stays as it is.
+        if (IsBinding(height) || IsBinding(alignment)) {
+            return;
+        }
+        item = AddRowItem(element);
+        item->heightSet = true;
+        item->savedHeight = height;
+        item->savedAlignment = alignment;
+    }
+    if (element.Height() != rowHeight) {
+        element.Height(rowHeight);
+    }
+    if (element.VerticalAlignment() != wux::VerticalAlignment::Top) {
+        element.VerticalAlignment(wux::VerticalAlignment::Top);
+    }
+}
+
+void ClearOneRowHeight(wux::FrameworkElement const& element) {
+    RowTransform* item = FindRowTransform(element);
+    if (item && item->heightSet) {
+        PutBackLocalValue(element, wux::FrameworkElement::HeightProperty(),
+                          item->savedHeight);
+        PutBackLocalValue(element,
+                          wux::FrameworkElement::VerticalAlignmentProperty(),
+                          item->savedAlignment);
+        item->heightSet = false;
+        item->savedHeight = nullptr;
+        item->savedAlignment = nullptr;
+    }
+}
+
 void ClearRowTransforms() {
     for (auto& item : g_rowTransforms) {
         try {
             auto element = item.element.get();
-            if (element && element.RenderTransform() == item.transform) {
+            if (!element) {
+                continue;
+            }
+            if (item.transform &&
+                element.RenderTransform() == item.transform) {
                 element.ClearValue(wux::UIElement::RenderTransformProperty());
+            }
+            if (item.heightSet) {
+                PutBackLocalValue(element,
+                                  wux::FrameworkElement::HeightProperty(),
+                                  item.savedHeight);
+                PutBackLocalValue(
+                    element, wux::FrameworkElement::VerticalAlignmentProperty(),
+                    item.savedAlignment);
             }
         } catch (...) {
         }
@@ -1031,8 +1107,9 @@ void ArrangeRows(TrackedElement& entry) {
 
     // The button list spans the whole frame and the notification area is
     // drawn over its right part. A row ends where the notification area
-    // starts, as the old mod's "width without extent" did. The notification
-    // area gets narrower when its icons wrap, so this is read on every pass.
+    // starts, less a small gap, as the old mod's "width without extent"
+    // did. The notification area can change width, so this is read on every
+    // pass.
     double rowWidth = entry.baseWidth;
     if (auto trayFrame = FindTrayFrameNear(frame)) {
         try {
@@ -1040,7 +1117,7 @@ void ArrangeRows(TrackedElement& entry) {
                 trayFrame.TransformToVisual(frame).TransformPoint({0, 0}).X;
             double repeaterLeft =
                 repeater.TransformToVisual(frame).TransformPoint({0, 0}).X;
-            double width = trayLeft - repeaterLeft;
+            double width = trayLeft - repeaterLeft - kTrayGap;
             if (width > 50 && width < rowWidth) {
                 rowWidth = width;
             }
@@ -1057,9 +1134,13 @@ void ArrangeRows(TrackedElement& entry) {
     }
     entry.rowsApplied = true;
 
+    // The list is as tall as the taskbar. The buttons get one row each
+    // below, Start and a notification area inside the list keep the full
+    // height.
+    double fullHeight = rows * rowHeight;
     g_selfSetting = true;
-    if (repeater.Height() != rowHeight) {
-        repeater.Height(rowHeight);
+    if (repeater.Height() != fullHeight) {
+        repeater.Height(fullHeight);
     }
     if (repeater.VerticalAlignment() != wux::VerticalAlignment::Top) {
         repeater.VerticalAlignment(wux::VerticalAlignment::Top);
@@ -1101,19 +1182,12 @@ void ArrangeRows(TrackedElement& entry) {
     // end of the taskbar at full height, and the rows end where it starts.
     // Without this it was packed in after the last button and its taller
     // frame stuck out above the taskbar, which hid the clock.
+    // Windows packs the free space of the list into a margin before it, so
+    // its slot is wider than it looks. The rows end a small gap before the
+    // notification area itself, and Windows is told the first row is that
+    // much shorter.
+    double firstRowExtra = 0;
     if (trayFrame) {
-        if (!g_trayInList.exchange(true)) {
-            // Put the tray icon list and its parents back to one row.
-            LogLine(L"Notification area is inside the button list, it stays "
-                    L"one row high");
-            for (size_t i = 0; i < g_tracked.size(); i++) {
-                if (g_tracked[i].kind == ElementKind::TrayItems) {
-                    ApplyTrayRows(g_tracked[i]);
-                } else if (g_tracked[i].trayParent) {
-                    ApplyHeight(g_tracked[i]);
-                }
-            }
-        }
         try {
             double repeaterLeft =
                 repeater.TransformToVisual(frame).TransformPoint({0, 0}).X;
@@ -1126,9 +1200,11 @@ void ArrangeRows(TrackedElement& entry) {
             SetRowOffset(trayItem.element,
                          right - (trayItem.slot.X + trayItem.slot.Width),
                          -trayTop);
-            double width = right - trayItem.slot.Width;
+            double windowsWidth = right - trayFrame.ActualWidth();
+            double width = windowsWidth - kTrayGap;
             if (width > 50 && width < rowWidth) {
                 rowWidth = width;
+                firstRowExtra = width - windowsWidth;
             }
         } catch (...) {
         }
@@ -1146,6 +1222,18 @@ void ArrangeRows(TrackedElement& entry) {
         items[0].slot.Width < rowWidth / 2) {
         indent = items[0].slot.Width;
     }
+
+    // Start fills its whole column, from the top edge to the bottom edge.
+    // The other buttons are one row high, at the top of their slot.
+    g_selfSetting = true;
+    for (size_t i = 0; i < items.size(); i++) {
+        if (i == 0 && indent > 0) {
+            ClearOneRowHeight(items[i].element);
+        } else {
+            SetOneRowHeight(items[i].element, rowHeight);
+        }
+    }
+    g_selfSetting = false;
 
     double x = 0;
     int row = 0;
@@ -1182,10 +1270,26 @@ void ArrangeRows(TrackedElement& entry) {
     // layout loop.
     // Windows keeps the part of the list under the notification area free,
     // so the list gets the extra rows on top of its one row width.
-    double extraWidth = (rows - 1) * (rowWidth - indent) - rowEndGaps;
+    double extraWidth =
+        (rows - 1) * (rowWidth - indent) - rowEndGaps + firstRowExtra;
     double wantedRight = std::min(0.0, -extraWidth);
     wux::Thickness margin = repeater.Margin();
-    if (std::fabs(margin.Right - wantedRight) > 1) {
+    // A wider list lets Windows widen some buttons, and then one of them may
+    // no longer fit its row, which asks for a narrower list again. Seen with
+    // 40 windows at 3 rows: the two layouts took turns until the pause below
+    // stopped on the one with a button past the screen edge. While every
+    // button fits and none was added, the list doesn't grow by less than one
+    // button, since that can't make room for another button anyway.
+    static thread_local size_t lastItemCount = 0;
+    double widest = 0;
+    for (auto const& item : items) {
+        widest = std::max(widest, static_cast<double>(item.slot.Width));
+    }
+    bool smallGrowth = wantedRight < margin.Right &&
+                       margin.Right - wantedRight <= widest &&
+                       perRow[rows] == 0 && items.size() == lastItemCount;
+    lastItemCount = items.size();
+    if (std::fabs(margin.Right - wantedRight) > 1 && !smallGrowth) {
         static thread_local ULONGLONG windowStart = 0;
         static thread_local int changes = 0;
         ULONGLONG now = GetTickCount64();
@@ -1224,9 +1328,10 @@ void ArrangeRows(TrackedElement& entry) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Notification area rows. The icon list is an ItemsControl. Its panel is
-// replaced by a WrapGrid that fills the rows column by column, as the old mod
-// did. Restoring puts the original panel value back.
+// Notification area height. With more than one row the parents of the icon
+// list that Windows gave a one row height get the full taskbar height, so the
+// icons, the clock and Show desktop are centered in it and their hover areas
+// fill it. The icons keep one line, so the area keeps its width.
 
 void TrackElement(InstanceHandle handle,
                   wux::FrameworkElement const& element,
@@ -1267,45 +1372,6 @@ wux::FrameworkElement FindItemsControl(wux::FrameworkElement const& host) {
     return nullptr;
 }
 
-double MeasureTrayItemWidth(wuxc::ItemsControl const& itemsControl) {
-    auto panel = itemsControl.ItemsPanelRoot();
-    if (!panel) {
-        return 0;
-    }
-    double width = 0;
-    int count = wuxm::VisualTreeHelper::GetChildrenCount(panel);
-    for (int i = 0; i < count; i++) {
-        auto child = wuxm::VisualTreeHelper::GetChild(panel, i)
-                         .try_as<wux::FrameworkElement>();
-        if (child && child.Visibility() == wux::Visibility::Visible) {
-            width = std::max(width, child.ActualWidth());
-        }
-    }
-    return width;
-}
-
-wuxc::ItemsPanelTemplate LoadWrapGridTemplate(int rows,
-                                              int itemWidth,
-                                              int itemHeight) {
-    WCHAR xaml[512];
-    _snwprintf(xaml, ARRAYSIZE(xaml) - 1,
-               L"<ItemsPanelTemplate "
-               L"xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/"
-               L"presentation\"><WrapGrid Orientation=\"Vertical\" "
-               L"MaximumRowsOrColumns=\"%d\" ItemWidth=\"%d\" "
-               L"ItemHeight=\"%d\" VerticalAlignment=\"Center\"/>"
-               L"</ItemsPanelTemplate>",
-               rows, itemWidth, itemHeight);
-    xaml[ARRAYSIZE(xaml) - 1] = L'\0';
-    try {
-        return wux::Markup::XamlReader::Load(xaml)
-            .as<wuxc::ItemsPanelTemplate>();
-    } catch (...) {
-        LogLine(L"WrapGrid template failed %08X", winrt::to_hresult());
-        return nullptr;
-    }
-}
-
 // Parents of the icon list that Windows gave a fixed one row height get the
 // full taskbar height, otherwise the second row would be cut off.
 void TrackTrayAncestors(wux::FrameworkElement const& element) {
@@ -1343,70 +1409,20 @@ void ApplyTrayRows(TrackedElement& entry) {
     if (!element) {
         return;
     }
-    auto itemsControl = element.try_as<wuxc::ItemsControl>();
-    if (!itemsControl) {
+    // The parents go back to their own height through ApplyHeight.
+    if (!TrayFullHeightOn()) {
+        entry.rowsApplied = false;
         return;
     }
-
-    int rows = g_effectiveRows;
-    if (g_unloading || !TrayRowsOn()) {
-        if (entry.rowsApplied) {
-            RestoreSaved(entry, element);
-            entry.rowsApplied = false;
-            entry.trayRows = 0;
-            entry.trayItemHeight = 0;
-            LogLine(L"Tray rows undone");
-        }
-        return;
-    }
-
-    if (entry.baseWidth <= 0) {
-        // The width of one icon as Windows laid it out. Not known before the
-        // first layout pass, LayoutUpdated calls this again.
-        double width = MeasureTrayItemWidth(itemsControl);
-        if (!(width > 4)) {
-            return;
-        }
-        entry.baseWidth = width;
-    }
-
-    double itemHeight = std::floor(TargetFrameHeight() / rows);
-    if (!SaveOnce(entry, element, wuxc::ItemsControl::ItemsPanelProperty()) ||
-        !SaveOnce(entry, element, wux::FrameworkElement::HeightProperty()) ||
-        !SaveOnce(entry, element,
-                  wux::FrameworkElement::VerticalAlignmentProperty())) {
-        return;
-    }
-
-    if (entry.trayRows != rows || entry.trayItemHeight != itemHeight) {
-        auto itemsPanel = LoadWrapGridTemplate(
-            rows, static_cast<int>(std::ceil(entry.baseWidth)),
-            static_cast<int>(itemHeight));
-        if (!itemsPanel) {
-            return;
-        }
-        g_selfSetting = true;
-        itemsControl.ItemsPanel(itemsPanel);
-        g_selfSetting = false;
+    if (!entry.rowsApplied) {
         entry.rowsApplied = true;
-        entry.trayRows = rows;
-        entry.trayItemHeight = itemHeight;
-        LogLine(L"Tray rows %d, icon slot %.0fx%.0f", rows, entry.baseWidth,
-                itemHeight);
-        TrackTrayAncestors(element);
+        LogLine(L"Notification area gets the full taskbar height");
     }
-
-    g_selfSetting = true;
-    SetDoubleIfDifferent(element, wux::FrameworkElement::HeightProperty(),
-                         rows * itemHeight);
-    if (element.VerticalAlignment() != wux::VerticalAlignment::Center) {
-        element.VerticalAlignment(wux::VerticalAlignment::Center);
-    }
-    g_selfSetting = false;
+    TrackTrayAncestors(element);
 }
 
 void ApplyTrayHost(TrackedElement& entry) {
-    if (g_unloading || !TrayRowsOn()) {
+    if (!TrayFullHeightOn()) {
         return;
     }
     auto host = entry.element.get();
