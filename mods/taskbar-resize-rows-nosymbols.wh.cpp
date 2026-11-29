@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.22
+// @version         0.1.23
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -94,6 +94,8 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.23: Turning the mod off can no longer hang if a leftover grip window
+  won't close. Small code cleanups.
 - v0.1.22: The drag grip window is made and closed on the taskbar's own
   thread. The mod waits for its background threads before it unloads. The
   debug log file setting is gone, the mod writes to the Windhawk log only.
@@ -176,7 +178,6 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdarg>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -244,13 +245,12 @@ void LoadSettings() {
                                g_settings.maxRows);
     g_settings.iconSize = ClampInt(Wh_GetIntSetting(L"IconSize"), 0, 128);
     g_settings.multirowLayout = Wh_GetIntSetting(L"MultirowLayout") != 0;
-    PCWSTR trayLayout = Wh_GetStringSetting(L"TrayIconLayout");
-    g_settings.trayWrap = !trayLayout || wcscmp(trayLayout, L"line") != 0;
-    Wh_FreeStringSetting(trayLayout);
-    PCWSTR trayHighlight = Wh_GetStringSetting(L"TrayHighlight");
+    g_settings.trayWrap =
+        wcscmp(WindhawkUtils::StringSetting::make(L"TrayIconLayout"),
+               L"line") != 0;
     g_settings.trayFullHighlight =
-        trayHighlight && wcscmp(trayHighlight, L"full") == 0;
-    Wh_FreeStringSetting(trayHighlight);
+        wcscmp(WindhawkUtils::StringSetting::make(L"TrayHighlight"),
+               L"full") == 0;
     g_settings.edgeResizeEnabled = Wh_GetIntSetting(L"EdgeResizeEnabled") != 0;
     g_settings.edgeResizeGripPixels =
         ClampInt(Wh_GetIntSetting(L"EdgeResizeGripPixels"), 2, 32);
@@ -2497,7 +2497,7 @@ void WINAPI FinalDiagReleaseForCurrentThread(PVOID testHooks) {
 // The threads that call AdviseVisualTreeChange. Wh_ModUninit waits for each
 // one and closes its handle, so none is left running in the unloaded module.
 std::mutex g_adviseThreadsMutex;
-[[clang::no_destroy]] std::vector<HANDLE> g_adviseThreads;
+std::vector<HANDLE> g_adviseThreads;
 
 VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> site)
     : m_xamlDiagnostics(site.as<IXamlDiagnostics>()) {
@@ -3681,18 +3681,25 @@ void WINAPI DestroyWindowForCurrentThread(PVOID param) {
 // The last check at unload: any grip window of this process that is still
 // there (one made by the CreateWindowExW hook while the mod was being turned
 // off, say) is destroyed on its own thread before the class goes away.
+// The windows are listed first and each one is tried once, so a window that
+// can't be destroyed is logged and skipped instead of being found again.
 void DestroyLeftoverGripWindows() {
+    std::vector<HWND> leftovers;
     HWND hWnd = nullptr;
     while ((hWnd = FindWindowEx(nullptr, hWnd, kGripClassName, nullptr))) {
         DWORD processId = 0;
         GetWindowThreadProcessId(hWnd, &processId);
-        if (processId != GetCurrentProcessId()) {
-            continue;
+        if (processId == GetCurrentProcessId()) {
+            leftovers.push_back(hWnd);
         }
+    }
+    for (HWND leftover : leftovers) {
         Wh_Log(L"Destroying a leftover grip window");
-        RunFromWindowThread(hWnd, DestroyWindowForCurrentThread, hWnd);
-        // The list changed, start over.
-        hWnd = nullptr;
+        if (!RunFromWindowThread(leftover, DestroyWindowForCurrentThread,
+                                 leftover) ||
+            IsWindow(leftover)) {
+            Wh_Log(L"A leftover grip window could not be destroyed");
+        }
     }
 }
 
