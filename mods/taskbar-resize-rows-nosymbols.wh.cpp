@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.20
+// @version         0.1.21
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -37,9 +37,12 @@ published PDB files for a new taskbar build.
   before the notification area. Start is as tall as the taskbar, with its icon
   in the middle, and the rows under the first one start to the right of it.
   A click anywhere on that tall Start button opens Start, and a right-click
-  opens the Win+X menu. The notification area, the clock and Show desktop
-  are as tall as the taskbar too. Their icons stay on one line in the middle,
-  so that area keeps the width it has at one row. It's experimental.
+  opens the Win+X menu. Show desktop is as tall as the taskbar too. The
+  notification area icons fill the rows from the top left, so that area gets
+  narrower and the button rows get longer. The icons and the clock keep the
+  hover and click area they have at one row. Two settings change that part:
+  the icons can stay on one line in the middle, and the icons and the clock
+  can light up the full taskbar height. It's experimental.
 
 ## Limits
 - The drag grip is for the primary taskbar, and only while it's horizontal.
@@ -75,6 +78,9 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.21: The notification area icons fill the rows again, and they and the
+  clock keep their one row highlight instead of a full height one like Show
+  desktop. Two new settings bring back the 0.1.20 look.
 - v0.1.20: The button list no longer flips between two widths 8 times a
   second when many windows are open.
 - v0.1.19: The grip only uses hit areas that a second measurement 250 ms
@@ -118,7 +124,19 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
   $description: Icon size in pixels at 100% scaling. 0 keeps the Windows size.
 - MultirowLayout: true
   $name: Wrap taskbar buttons into rows (experimental)
-  $description: Moves taskbar buttons that don't fit on the first row to the rows below. Start, the notification area and Show desktop then fill the full taskbar height. With it off, a taller taskbar stretches the buttons instead.
+  $description: Moves taskbar buttons that don't fit on the first row to the rows below. Start and Show desktop then fill the full taskbar height. With it off, a taller taskbar stretches the buttons instead.
+- TrayIconLayout: wrap
+  $name: Notification area icons on a taller taskbar
+  $description: How the icons next to the clock use two or more rows. With "Fill the rows" they stack into the rows, so the notification area gets narrower and the button rows get longer.
+  $options:
+  - wrap: Fill the rows
+  - line: One line in the middle
+- TrayHighlight: icon
+  $name: Notification area highlight
+  $description: How tall the hover and click area of the notification area icons and the clock is on a taller taskbar. Show desktop always fills the full height.
+  $options:
+  - icon: Icon size, like one row
+  - full: Full taskbar height
 - EdgeResizeEnabled: true
   $name: Drag the top edge to resize
 - EdgeResizeGripPixels: 8
@@ -157,6 +175,7 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.h>
@@ -182,6 +201,11 @@ struct {
     std::atomic<int> maxRows;
     std::atomic<int> iconSize;
     std::atomic<bool> multirowLayout;
+    // Notification area at more than one row: icons fill the rows (true) or
+    // stay on one line, and the icons and clock are one row tall (false) or
+    // as tall as the taskbar.
+    std::atomic<bool> trayWrap;
+    std::atomic<bool> trayFullHighlight;
     std::atomic<bool> edgeResizeEnabled;
     std::atomic<int> edgeResizeGripPixels;
     std::atomic<bool> debugLog;
@@ -209,6 +233,13 @@ void LoadSettings() {
                                g_settings.maxRows);
     g_settings.iconSize = ClampInt(Wh_GetIntSetting(L"IconSize"), 0, 128);
     g_settings.multirowLayout = Wh_GetIntSetting(L"MultirowLayout") != 0;
+    PCWSTR trayLayout = Wh_GetStringSetting(L"TrayIconLayout");
+    g_settings.trayWrap = !trayLayout || wcscmp(trayLayout, L"line") != 0;
+    Wh_FreeStringSetting(trayLayout);
+    PCWSTR trayHighlight = Wh_GetStringSetting(L"TrayHighlight");
+    g_settings.trayFullHighlight =
+        trayHighlight && wcscmp(trayHighlight, L"full") == 0;
+    Wh_FreeStringSetting(trayHighlight);
     g_settings.edgeResizeEnabled = Wh_GetIntSetting(L"EdgeResizeEnabled") != 0;
     g_settings.edgeResizeGripPixels =
         ClampInt(Wh_GetIntSetting(L"EdgeResizeGripPixels"), 2, 32);
@@ -471,6 +502,10 @@ struct TrackedElement {
     int64_t heightToken = 0;
     int64_t maxHeightToken = 0;
     winrt::event_token layoutUpdatedToken{};
+    // TrayItems only: keeps Left and Right in icon order while the icons
+    // fill the rows.
+    winrt::event_token previewKeyToken{};
+    winrt::event_token gettingFocusToken{};
     // Repeater and TrayItems.
     double baseWidth = 0;
     double baseFrameWidth = 0;
@@ -478,6 +513,10 @@ struct TrackedElement {
     // Inner only: a notification area parent, sized only while the taskbar
     // has more than one row.
     bool trayParent = false;
+    // TrayItems only: columns and item height of the WrapGrid that was set,
+    // 0 while the icons keep Windows' own one line panel.
+    int trayRows = 0;
+    double trayItemHeight = 0;
 };
 
 // A button the rows layout changed: moved into its row, given a one row
@@ -1507,6 +1546,400 @@ void TrackTrayAncestors(wux::FrameworkElement const& element) {
     }
 }
 
+// Items of the notification area (the chevron, the icon list, the quick
+// settings buttons, the clock) that the mod made one row tall and centred, so
+// their hover and press background keeps the stock shape on a taller taskbar.
+struct TraySlot {
+    winrt::weak_ref<wux::FrameworkElement> element;
+    wf::IInspectable savedHeight{nullptr};
+    wf::IInspectable savedAlignment{nullptr};
+};
+thread_local std::vector<TraySlot> g_traySlots;
+
+TraySlot* FindTraySlot(wux::FrameworkElement const& element) {
+    for (auto& slot : g_traySlots) {
+        auto tracked = slot.element.get();
+        if (tracked && tracked == element) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+void SetTraySlot(wux::FrameworkElement const& element, double height) {
+    if (!FindTraySlot(element)) {
+        auto savedHeight =
+            element.ReadLocalValue(wux::FrameworkElement::HeightProperty());
+        auto savedAlignment = element.ReadLocalValue(
+            wux::FrameworkElement::VerticalAlignmentProperty());
+        // A bound value is Windows' own and stays as it is.
+        if (IsBinding(savedHeight) || IsBinding(savedAlignment)) {
+            return;
+        }
+        TraySlot slot;
+        slot.element = winrt::make_weak(element);
+        slot.savedHeight = savedHeight;
+        slot.savedAlignment = savedAlignment;
+        g_traySlots.push_back(std::move(slot));
+    }
+    g_selfSetting = true;
+    if (element.Height() != height) {
+        element.Height(height);
+    }
+    if (element.VerticalAlignment() != wux::VerticalAlignment::Center) {
+        element.VerticalAlignment(wux::VerticalAlignment::Center);
+    }
+    g_selfSetting = false;
+}
+
+void ClearTraySlot(wux::FrameworkElement const& element) {
+    for (auto it = g_traySlots.begin(); it != g_traySlots.end(); ++it) {
+        auto tracked = it->element.get();
+        if (tracked && tracked == element) {
+            g_selfSetting = true;
+            PutBackLocalValue(element, wux::FrameworkElement::HeightProperty(),
+                              it->savedHeight);
+            PutBackLocalValue(
+                element, wux::FrameworkElement::VerticalAlignmentProperty(),
+                it->savedAlignment);
+            g_selfSetting = false;
+            g_traySlots.erase(it);
+            return;
+        }
+    }
+}
+
+void ClearAllTraySlots() {
+    g_selfSetting = true;
+    for (auto& slot : g_traySlots) {
+        try {
+            if (auto element = slot.element.get()) {
+                PutBackLocalValue(element,
+                                  wux::FrameworkElement::HeightProperty(),
+                                  slot.savedHeight);
+                PutBackLocalValue(
+                    element, wux::FrameworkElement::VerticalAlignmentProperty(),
+                    slot.savedAlignment);
+            }
+        } catch (...) {
+        }
+    }
+    g_selfSetting = false;
+    g_traySlots.clear();
+}
+
+// The width of one icon as Windows laid it out on one line, and how many
+// icons are shown.
+double MeasureTrayItemWidth(wuxc::ItemsControl const& itemsControl,
+                            int* shown = nullptr) {
+    if (shown) {
+        *shown = 0;
+    }
+    auto panel = itemsControl.ItemsPanelRoot();
+    if (!panel) {
+        return 0;
+    }
+    double width = 0;
+    int count = wuxm::VisualTreeHelper::GetChildrenCount(panel);
+    for (int i = 0; i < count; i++) {
+        auto child = wuxm::VisualTreeHelper::GetChild(panel, i)
+                         .try_as<wux::FrameworkElement>();
+        if (child && child.Visibility() == wux::Visibility::Visible) {
+            width = std::max(width, child.ActualWidth());
+            if (shown) {
+                (*shown)++;
+            }
+        }
+    }
+    return width;
+}
+
+// A WrapGrid that fills the rows left to right, row by row, the same way the
+// button rows fill, so the icons keep the order they have on one line.
+// Centred, so a short grid lines up with the clock and the quick settings
+// icons, which sit in the middle of the taskbar.
+wuxc::ItemsPanelTemplate LoadWrapGridTemplate(int columns,
+                                              int itemWidth,
+                                              int itemHeight) {
+    WCHAR xaml[512];
+    _snwprintf(xaml, ARRAYSIZE(xaml) - 1,
+               L"<ItemsPanelTemplate "
+               L"xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/"
+               L"presentation\"><WrapGrid Orientation=\"Horizontal\" "
+               L"MaximumRowsOrColumns=\"%d\" ItemWidth=\"%d\" "
+               L"ItemHeight=\"%d\" VerticalAlignment=\"Center\"/>"
+               L"</ItemsPanelTemplate>",
+               columns, itemWidth, itemHeight);
+    xaml[ARRAYSIZE(xaml) - 1] = L'\0';
+    try {
+        return wux::Markup::XamlReader::Load(xaml)
+            .as<wuxc::ItemsPanelTemplate>();
+    } catch (...) {
+        LogLine(L"WrapGrid template failed %08X", winrt::to_hresult());
+        return nullptr;
+    }
+}
+
+// The horizontal StackPanel inside SystemTrayFrame that holds the chevron,
+// the icon list, the quick settings buttons, the clock and Show desktop.
+wux::FrameworkElement FindTrayItemsRow(wux::FrameworkElement const& iconList) {
+    wux::DependencyObject node = iconList;
+    for (int depth = 0; node && depth < 4; depth++) {
+        node = wuxm::VisualTreeHelper::GetParent(node);
+        auto parent = node ? node.try_as<wux::FrameworkElement>() : nullptr;
+        if (parent && parent.Name() == L"SystemTrayFrameGrid") {
+            return parent;
+        }
+    }
+    return nullptr;
+}
+
+// Every item of the notification area but Show desktop gets one row of
+// height, centred, unless the full height highlight is on. With the icons
+// filling the rows the icon list sizes itself.
+void ApplyTraySlots(wux::FrameworkElement const& iconList, bool wrap) {
+    auto itemsRow = FindTrayItemsRow(iconList);
+    if (!itemsRow) {
+        return;
+    }
+    double rowHeight = g_settings.rowHeight;
+    bool oneRow = !g_settings.trayFullHighlight;
+    int count = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
+    for (int i = 0; i < count; i++) {
+        auto child = wuxm::VisualTreeHelper::GetChild(itemsRow, i)
+                         .try_as<wux::FrameworkElement>();
+        if (!child) {
+            continue;
+        }
+        bool keep = child.Name() == L"ShowDesktopStack" ||
+                    (wrap && child == iconList);
+        if (oneRow && !keep) {
+            SetTraySlot(child, rowHeight);
+        } else {
+            ClearTraySlot(child);
+        }
+    }
+}
+
+// The first control in an icon that can take keyboard focus.
+wuxc::Control FindFocusableIn(wux::DependencyObject const& node, int depth) {
+    if (auto control = node.try_as<wuxc::Control>()) {
+        if (control.IsEnabled() && control.IsTabStop() &&
+            control.Visibility() == wux::Visibility::Visible) {
+            return control;
+        }
+    }
+    if (depth > 8) {
+        return nullptr;
+    }
+    int count = wuxm::VisualTreeHelper::GetChildrenCount(node);
+    for (int i = 0; i < count; i++) {
+        if (auto found = FindFocusableIn(
+                wuxm::VisualTreeHelper::GetChild(node, i), depth + 1)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+// With the icons in a grid, XAML moves the focus by position, so Right from
+// the first icon of a column jumped past the icons under it. Left and Right
+// move to the previous and next icon instead, as on one line. Past either
+// end, the focus first goes to the end icon nearest the middle line, where
+// the quick settings and the clock sit, and Windows then makes the move out
+// of the list itself, so its own buttons get the focus the way they expect.
+void OnTrayIconsPreviewKeyDown(wux::FrameworkElement const& iconList,
+                               wux::Input::KeyRoutedEventArgs const& args) {
+    auto key = args.Key();
+    bool next = key == winrt::Windows::System::VirtualKey::Right;
+    if (!next && key != winrt::Windows::System::VirtualKey::Left) {
+        return;
+    }
+    TrackedElement* entry = nullptr;
+    for (auto& tracked : g_tracked) {
+        if (tracked.kind == ElementKind::TrayItems &&
+            tracked.element.get() == iconList) {
+            entry = &tracked;
+            break;
+        }
+    }
+    auto itemsControl = iconList.try_as<wuxc::ItemsControl>();
+    if (!entry || entry->trayRows == 0 || !itemsControl) {
+        return;
+    }
+    auto panel = itemsControl.ItemsPanelRoot();
+    auto source = args.OriginalSource().try_as<wux::DependencyObject>();
+    if (!panel || !source) {
+        return;
+    }
+    // The icon that holds the focus is the child of the panel above it.
+    wux::DependencyObject item = source;
+    for (int depth = 0; item && depth < 12; depth++) {
+        auto parent = wuxm::VisualTreeHelper::GetParent(item);
+        if (parent == panel) {
+            break;
+        }
+        item = parent;
+    }
+    if (!item || wuxm::VisualTreeHelper::GetParent(item) != panel) {
+        return;
+    }
+    int count = wuxm::VisualTreeHelper::GetChildrenCount(panel);
+    int index = -1;
+    for (int i = 0; i < count; i++) {
+        if (wuxm::VisualTreeHelper::GetChild(panel, i) == item) {
+            index = i;
+            break;
+        }
+    }
+    if (index < 0) {
+        return;
+    }
+    auto focusIn = [&](wux::DependencyObject const& parent, int from) {
+        int total = wuxm::VisualTreeHelper::GetChildrenCount(parent);
+        for (int i = from; i >= 0 && i < total; i += next ? 1 : -1) {
+            auto child = wuxm::VisualTreeHelper::GetChild(parent, i)
+                             .try_as<wux::UIElement>();
+            if (!child || child.Visibility() != wux::Visibility::Visible) {
+                continue;
+            }
+            if (auto control = FindFocusableIn(child, 0)) {
+                if (control.Focus(wux::FocusState::Keyboard)) {
+                    args.Handled(true);
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+    if (focusIn(panel, index + (next ? 1 : -1))) {
+        if (g_settings.debugLog) {
+            LogLine(L"Tray key %s from icon %d of %d: next icon",
+                    next ? L"Right" : L"Left", index, count);
+        }
+        return;
+    }
+    // Past the last or first icon: XAML's own directional move, started from
+    // the middle line at the edge of the list, with the list left out. The
+    // quick settings button needs a move that comes with a direction to put
+    // the focus on its first part and walk its parts in order. The search
+    // stays inside the item next to the icon list, or a full height Show
+    // desktop can win it.
+    auto root = iconList.XamlRoot() ? iconList.XamlRoot().Content() : nullptr;
+    if (!root) {
+        return;
+    }
+    auto origin = iconList.TransformToVisual(root).TransformPoint({0, 0});
+    double width = iconList.ActualWidth();
+    double height = iconList.ActualHeight();
+    wux::Input::FindNextElementOptions options;
+    options.SearchRoot(root);
+    options.ExclusionRect({origin.X, origin.Y, static_cast<float>(width),
+                           static_cast<float>(height)});
+    float hintX = static_cast<float>(next ? origin.X + width - 1 : origin.X);
+    options.HintRect({hintX, static_cast<float>(origin.Y + height / 2 - 1), 1,
+                      2});
+    auto direction = next ? wux::Input::FocusNavigationDirection::Right
+                          : wux::Input::FocusNavigationDirection::Left;
+    if (auto itemsRow = FindTrayItemsRow(iconList)) {
+        int rowCount = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
+        int at = -1;
+        for (int i = 0; i < rowCount; i++) {
+            if (wuxm::VisualTreeHelper::GetChild(itemsRow, i) == iconList) {
+                at = i;
+                break;
+            }
+        }
+        for (int i = at + (next ? 1 : -1); at >= 0 && i >= 0 && i < rowCount;
+             i += next ? 1 : -1) {
+            auto sibling = wuxm::VisualTreeHelper::GetChild(itemsRow, i)
+                               .try_as<wux::FrameworkElement>();
+            if (!sibling || sibling.Visibility() != wux::Visibility::Visible ||
+                !(sibling.ActualWidth() > 0) || !FindFocusableIn(sibling, 0)) {
+                continue;
+            }
+            options.SearchRoot(sibling);
+            if (wux::Input::FocusManager::TryMoveFocus(direction, options)) {
+                args.Handled(true);
+            }
+            break;
+        }
+    }
+    if (!args.Handled()) {
+        options.SearchRoot(root);
+        if (wux::Input::FocusManager::TryMoveFocus(direction, options)) {
+            args.Handled(true);
+        }
+    }
+    if (g_settings.debugLog) {
+        LogLine(L"Tray key %s from icon %d of %d: out of the list %s",
+                next ? L"Right" : L"Left", index, count,
+                args.Handled() ? L"moved" : L"left to Windows");
+    }
+}
+
+// Coming into the stacked icons from the right with Left, Windows picks the
+// icon by position, which is the middle row. As on one line, the focus goes
+// to the last icon instead, and to the first one coming from the left.
+void OnTrayIconsGettingFocus(wux::FrameworkElement const& iconList,
+                             wux::Input::GettingFocusEventArgs const& args) {
+    auto direction = args.Direction();
+    bool fromRight = direction == wux::Input::FocusNavigationDirection::Left;
+    if (!fromRight &&
+        direction != wux::Input::FocusNavigationDirection::Right) {
+        return;
+    }
+    TrackedElement* entry = nullptr;
+    for (auto& tracked : g_tracked) {
+        if (tracked.kind == ElementKind::TrayItems &&
+            tracked.element.get() == iconList) {
+            entry = &tracked;
+            break;
+        }
+    }
+    auto itemsControl = iconList.try_as<wuxc::ItemsControl>();
+    if (!entry || entry->trayRows == 0 || !itemsControl) {
+        return;
+    }
+    // Only a move that comes from outside the list.
+    for (auto node = args.OldFocusedElement(); node;
+         node = wuxm::VisualTreeHelper::GetParent(node)) {
+        if (node == iconList) {
+            return;
+        }
+    }
+    auto panel = itemsControl.ItemsPanelRoot();
+    if (!panel) {
+        return;
+    }
+    int count = wuxm::VisualTreeHelper::GetChildrenCount(panel);
+    for (int k = 0; k < count; k++) {
+        int i = fromRight ? count - 1 - k : k;
+        auto child = wuxm::VisualTreeHelper::GetChild(panel, i)
+                         .try_as<wux::UIElement>();
+        if (!child || child.Visibility() != wux::Visibility::Visible) {
+            continue;
+        }
+        if (auto control = FindFocusableIn(child, 0)) {
+            if (control != args.NewFocusedElement()) {
+                args.TrySetNewFocusedElement(control);
+            }
+            return;
+        }
+    }
+}
+
+void UndoTrayIconRows(TrackedElement& entry,
+                      wux::FrameworkElement const& element) {
+    if (entry.trayRows != 0) {
+        RestoreSaved(entry, element);
+        entry.trayRows = 0;
+        entry.trayItemHeight = 0;
+        entry.baseWidth = 0;
+        LogLine(L"Tray icons back on one line");
+    }
+}
+
 void ApplyTrayRows(TrackedElement& entry) {
     auto element = entry.element.get();
     if (!element) {
@@ -1514,7 +1947,11 @@ void ApplyTrayRows(TrackedElement& entry) {
     }
     // The parents go back to their own height through ApplyHeight.
     if (!TrayFullHeightOn()) {
-        entry.rowsApplied = false;
+        if (entry.rowsApplied) {
+            UndoTrayIconRows(entry, element);
+            ClearAllTraySlots();
+            entry.rowsApplied = false;
+        }
         return;
     }
     if (!entry.rowsApplied) {
@@ -1522,6 +1959,68 @@ void ApplyTrayRows(TrackedElement& entry) {
         LogLine(L"Notification area gets the full taskbar height");
     }
     TrackTrayAncestors(element);
+
+    int rows = g_effectiveRows;
+    double itemHeight = g_settings.rowHeight;
+    auto itemsControl = element.try_as<wuxc::ItemsControl>();
+    int shown = 0;
+    // Like the button rows, the icons only wrap with the rows layout on.
+    bool wrap =
+        g_settings.trayWrap && g_settings.multirowLayout && itemsControl;
+    if (wrap && entry.baseWidth <= 0) {
+        // Not known before the first layout pass, LayoutUpdated calls this
+        // again.
+        double width = MeasureTrayItemWidth(itemsControl);
+        if (width > 4) {
+            entry.baseWidth = width;
+        } else {
+            wrap = false;
+        }
+    }
+    if (!wrap) {
+        UndoTrayIconRows(entry, element);
+        ApplyTraySlots(element, false);
+        return;
+    }
+    // As few columns as the rows allow, so 5 icons on 4 rows take two
+    // columns and three rows.
+    MeasureTrayItemWidth(itemsControl, &shown);
+    int columns = shown > 0 ? (shown + rows - 1) / rows : 1;
+
+    // The icon list fills the rows itself, so it can't keep a one row slot.
+    ClearTraySlot(element);
+    if (!SaveOnce(entry, element, wuxc::ItemsControl::ItemsPanelProperty()) ||
+        !SaveOnce(entry, element, wux::FrameworkElement::HeightProperty()) ||
+        !SaveOnce(entry, element,
+                  wux::FrameworkElement::VerticalAlignmentProperty())) {
+        ApplyTraySlots(element, false);
+        return;
+    }
+    if (entry.trayRows != columns || entry.trayItemHeight != itemHeight) {
+        auto itemsPanel = LoadWrapGridTemplate(
+            columns, static_cast<int>(std::ceil(entry.baseWidth)),
+            static_cast<int>(itemHeight));
+        if (!itemsPanel) {
+            ApplyTraySlots(element, false);
+            return;
+        }
+        g_selfSetting = true;
+        itemsControl.ItemsPanel(itemsPanel);
+        g_selfSetting = false;
+        entry.trayRows = columns;
+        entry.trayItemHeight = itemHeight;
+        LogLine(L"Tray icons in %d columns (%d icons, %d rows), icon slot"
+                L" %.0fx%.0f",
+                columns, shown, rows, entry.baseWidth, itemHeight);
+    }
+    g_selfSetting = true;
+    SetDoubleIfDifferent(element, wux::FrameworkElement::HeightProperty(),
+                         rows * itemHeight);
+    if (element.VerticalAlignment() != wux::VerticalAlignment::Center) {
+        element.VerticalAlignment(wux::VerticalAlignment::Center);
+    }
+    g_selfSetting = false;
+    ApplyTraySlots(element, true);
 }
 
 void ApplyTrayHost(TrackedElement& entry) {
@@ -1669,10 +2168,13 @@ void WINAPI DumpForCurrentThread(PVOID) {
             fileName[ARRAYSIZE(fileName) - 1] = L'\0';
             WCHAR header[160];
             _snwprintf(header, ARRAYSIZE(header) - 1,
-                       L"rows %d, multirow %d, row height %d\r\n",
+                       L"rows %d, multirow %d, row height %d, tray wrap %d,"
+                       L" tray full highlight %d\r\n",
                        g_effectiveRows.load(),
                        g_settings.multirowLayout.load(),
-                       g_settings.rowHeight.load());
+                       g_settings.rowHeight.load(),
+                       g_settings.trayWrap.load(),
+                       g_settings.trayFullHighlight.load());
             header[ARRAYSIZE(header) - 1] = L'\0';
             std::wstring out = header;
             int budget = 4000;
@@ -1754,6 +2256,34 @@ void TrackElement(InstanceHandle handle,
                 g_inArrangeRows = false;
             });
     } else if (kind == ElementKind::TrayItems) {
+        entry.previewKeyToken = element.PreviewKeyDown(
+            [](wf::IInspectable const& sender,
+               wux::Input::KeyRoutedEventArgs const& args) {
+                if (g_unloading) {
+                    return;
+                }
+                try {
+                    if (auto list = sender.try_as<wux::FrameworkElement>()) {
+                        OnTrayIconsPreviewKeyDown(list, args);
+                    }
+                } catch (...) {
+                    Wh_Log(L"Tray key error %08X", winrt::to_hresult());
+                }
+            });
+        entry.gettingFocusToken = element.GettingFocus(
+            [](wux::UIElement const& sender,
+               wux::Input::GettingFocusEventArgs const& args) {
+                if (g_unloading) {
+                    return;
+                }
+                try {
+                    if (auto list = sender.try_as<wux::FrameworkElement>()) {
+                        OnTrayIconsGettingFocus(list, args);
+                    }
+                } catch (...) {
+                    Wh_Log(L"Tray focus error %08X", winrt::to_hresult());
+                }
+            });
         entry.layoutUpdatedToken = element.LayoutUpdated(
             [handle](wf::IInspectable const&, wf::IInspectable const&) {
                 if (g_unloading || g_inArrangeRows) {
@@ -1808,12 +2338,20 @@ void UntrackEntry(TrackedElement& entry, bool restore) {
         if (entry.layoutUpdatedToken) {
             element.LayoutUpdated(entry.layoutUpdatedToken);
         }
+        if (entry.previewKeyToken) {
+            element.PreviewKeyDown(entry.previewKeyToken);
+        }
+        if (entry.gettingFocusToken) {
+            element.GettingFocus(entry.gettingFocusToken);
+        }
     } catch (...) {
         Wh_Log(L"Untrack error %08X", winrt::to_hresult());
     }
     entry.heightToken = 0;
     entry.maxHeightToken = 0;
     entry.layoutUpdatedToken = {};
+    entry.previewKeyToken = {};
+    entry.gettingFocusToken = {};
     if (restore) {
         if (entry.kind == ElementKind::Repeater) {
             UndoRows(entry);
@@ -1898,6 +2436,7 @@ void WINAPI RestoreAllForCurrentThread(PVOID) {
         }
     }
     ClearRowTransforms();
+    ClearAllTraySlots();
     g_tracked.clear();
 }
 
@@ -3561,9 +4100,11 @@ void Wh_ModSettingsChanged() {
         Wh_SetIntValue(L"EdgeResizeRows", 0);
     }
 
-    LogLine(L"Settings: rows %d (effective %d), multirow %d, row height %d",
+    LogLine(L"Settings: rows %d (effective %d), multirow %d, row height %d,"
+            L" tray wrap %d, tray full highlight %d",
             g_settings.rows.load(), g_effectiveRows.load(),
-            g_settings.multirowLayout.load(), g_settings.rowHeight.load());
+            g_settings.multirowLayout.load(), g_settings.rowHeight.load(),
+            g_settings.trayWrap.load(), g_settings.trayFullHighlight.load());
 
     // The grip size or the grip switch may have changed, so the grip window
     // builds its region again.
