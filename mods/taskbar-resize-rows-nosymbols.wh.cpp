@@ -73,6 +73,31 @@ Three projects shaped this mod.
   https://github.com/TranslucentTB/TranslucentTB/tree/develop/ExplorerTAP
 
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
+
+## Changelog
+- v0.1.20: The button list no longer flips between two widths 8 times a
+  second when many windows are open.
+- v0.1.19: The grip only uses hit areas that a second measurement 250 ms
+  later confirms, so it doesn't cover the clock for 1.5 s after a window
+  opens or closes.
+- v0.1.18: Start, the notification area and Show desktop fill the taskbar
+  height. Rows end 8 px before the notification area.
+- v0.1.17: The Start column is taken only from a Start item that has a width.
+- v0.1.16: A layout where Start is 0 or 1 px wide no longer reaches the grip.
+- v0.1.15: The taskbar is measured again 1.5 and 5 seconds after a reload,
+  so the grip doesn't keep a half-built layout.
+- v0.1.14: On a top taskbar the bottom grip never covers the Start column.
+- v0.1.13: On a top taskbar the bottom grip stays off the last row's buttons.
+- v0.1.12: A right-click in the Start column opens the Win+X menu.
+- v0.1.11: The grip stays hidden until the first taskbar layout has settled.
+- v0.1.10: Rows fill from the top again. The whole Start column opens Start,
+  and the grip only covers free parts of the top edge.
+- v0.1.9: On build 29712 Start stays in the corner and the notification area
+  stays whole.
+- v0.1.8: Explorer no longer crashes when the mod is turned off and on again
+  after Task View or Alt+Tab was open.
+- v0.1.7: First public build. Buttons wrap into rows by default, and the grip
+  stays visible when the taskbar window has focus.
 */
 // ==/WindhawkModReadme==
 

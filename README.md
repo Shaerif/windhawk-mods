@@ -121,7 +121,7 @@ Settings: RowHeight (default 48), Rows (default 1), MinRows (default 1), MaxRows
 
 Limits: it works in explorer.exe only, on x86-64. Only a horizontal taskbar on the primary monitor is resized. Only one program can use XAML diagnostics in explorer at a time, so it can clash with Windows 11 Taskbar Styler, TranslucentTB or ExplorerBlurMica.
 
-It adapts GPL-3.0 code from Windows 11 Taskbar Styler, so this one mod is GPL-3.0. See [Credits](#credits). It was built and run on our PC on Windows 11 build 26300 during development. There's no recorded test with screenshots yet.
+It adapts GPL-3.0 code from Windows 11 Taskbar Styler, so this one mod is GPL-3.0. See [Credits](#credits). Version 0.1.20 passed layout, click and drag checks on build 29712 in a VM, and layout checks at 1 to 4 rows on build 26300 on our PC. The readme inside the mod has a changelog.
 
 ## Install
 You need [Windhawk](https://windhawk.net) installed first. Then pick one way.
@@ -188,7 +188,7 @@ Install Bulk Copy File and Folder Names, select the files and folders, and press
 Install Taskbar Always On Top and turn on auto-hide for the taskbar. When you reveal the taskbar, the mod moves it above the windows that cover it, topmost windows included. It only works in explorer.exe, and a window in a higher z-order band can still stay in front.
 
 ### How do I make the Windows 11 taskbar taller or give it more rows?
-Install Taskbar Resize and Rows Without Symbols and drag the top edge of the taskbar. It grows or shrinks one row at a time, and the mod remembers the row count. Turn on Wrap taskbar buttons into rows if you want the buttons to use the extra rows. That part is experimental and on by default.
+Install Taskbar Resize and Rows Without Symbols and drag the top edge of the taskbar. It grows or shrinks one row at a time, and the mod remembers the row count. The Wrap taskbar buttons into rows setting lets the buttons use the extra rows. It's experimental and on by default.
 
 ### Is it safe to run these mods?
 Each mod is one source file you can read before you install it. Windhawk compiles it on your machine. The clipboard watchdog starts in log-only mode and never ends a program on the protected list.
@@ -248,7 +248,7 @@ windhawk-cli.exe mod settings set <id> "'key=value'"
 | bulk-copy-file-and-folder-names | 0.3.0 | explorer.exe | withExtModifier, withExtKey, noExtModifier, noExtKey, separator, quoteNames, contextMenu |
 | restart-api-logger | 0.1.0 | MoUsoCoreWorker.exe, TrustedInstaller.exe | logLevel, fileLog |
 | taskbar-always-on-top | 0.1.4 | explorer.exe | includeSecondary, intervalMs, debugLog |
-| taskbar-resize-rows-nosymbols | 0.1.10 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, EdgeResizeEnabled, EdgeResizeGripPixels, DebugLog |
+| taskbar-resize-rows-nosymbols | 0.1.20 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, EdgeResizeEnabled, EdgeResizeGripPixels, DebugLog |
 
 
 ## Status
@@ -263,7 +263,7 @@ Tested on Windows 11 build 26300 with a single monitor. Eight of the ten mods ha
 - Focus Follows Mouse: one recorded live run with the default settings. A hover with no click gave focus to a window behind another one, and that window stayed behind. raiseWindow on and real apps haven't been tested.
 - Restart API Logger: no recorded live test of a restart. Its log file on our test PC shows that Windhawk loaded it into MoUsoCoreWorker.exe and TrustedInstaller.exe with all nine APIs hooked, but it hasn't logged a restart call yet.
 - Taskbar Always On Top: tested on build 26300 and on build 29683 in a VM, each with one monitor, auto-hide on and the taskbar at the bottom. With a topmost test window, the taskbar sat above it in 30 of 30 samples with the mod on and in 0 of 30 with it off. Secondary monitors and other taskbar positions haven't been tested.
-- Taskbar Resize and Rows Without Symbols: no recorded test with screenshots. Its debug log on our PC shows version 0.1.7 loaded into explorer.exe on build 26300 with two rows.
+- Taskbar Resize and Rows Without Symbols: version 0.1.20 was tested on build 29712 in a VM at 1 to 4 rows, with the taskbar at the bottom and at the top, auto-hide on, 150% scaling and 40 open windows. Start, Show desktop, the clock and the drag grip worked in every case, and turning the mod off and on after Task View and Alt+Tab didn't crash explorer. On our PC (build 26300, 150%) it loaded into explorer.exe and its own layout dumps at 1 to 4 rows pass. Checks there with a real mouse and a second monitor haven't been done yet.
 
 ## Credits
 Nine of the ten mods are original work. They use no code from other projects,
