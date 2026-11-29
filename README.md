@@ -258,7 +258,7 @@ windhawk-cli.exe mod settings set <id> "'key=value'"
 | bulk-copy-file-and-folder-names | 0.3.0 | explorer.exe | withExtModifier, withExtKey, noExtModifier, noExtKey, separator, quoteNames, contextMenu |
 | restart-api-logger | 0.1.0 | MoUsoCoreWorker.exe, TrustedInstaller.exe | logLevel, fileLog |
 | taskbar-always-on-top | 0.1.4 | explorer.exe | includeSecondary, intervalMs, debugLog |
-| taskbar-resize-rows-nosymbols | 0.1.21 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, TrayIconLayout, TrayHighlight, EdgeResizeEnabled, EdgeResizeGripPixels, DebugLog |
+| taskbar-resize-rows-nosymbols | 0.1.22 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, TrayIconLayout, TrayHighlight, EdgeResizeEnabled, EdgeResizeGripPixels |
 | taskbar-disable-thumbnails | 0.1.0 | explorer.exe | enabled, debugLog |
 
 
