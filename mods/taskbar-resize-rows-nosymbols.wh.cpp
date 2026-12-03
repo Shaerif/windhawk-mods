@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.23
+// @version         0.1.24
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -43,6 +43,10 @@ published PDB files for a new taskbar build.
   hover and click area they have at one row. Two settings change that part:
   the icons can stay on one line in the middle, and the icons and the clock
   can light up the full taskbar height. It's experimental.
+- The Separate System Tray Icons mod adds its own sound, Bluetooth, network,
+  Control Center and battery buttons next to the clock. With that mod on, this
+  mod stacks those buttons into the rows too, in the same order. A setting can
+  keep them on one line instead.
 
 ## Limits
 - The drag grip is for the primary taskbar, and only while it's horizontal.
@@ -94,6 +98,11 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.24: The buttons added by the Separate System Tray Icons mod stack into
+  the rows, so they take less width. Left and Right still walk them in their
+  one line order. A new setting can keep them on one line. With that mod on,
+  Right from the last notification icon no longer drops the keyboard focus out
+  of the taskbar.
 - v0.1.23: Turning the mod off can no longer hang if a leftover grip window
   won't close. Small code cleanups.
 - v0.1.22: The drag grip window is made and closed on the taskbar's own
@@ -150,6 +159,13 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
   $name: Notification area icons on a taller taskbar
   $description: How the icons next to the clock use two or more rows. With "Fill the rows" they stack into the rows, so the notification area gets narrower and the button rows get longer.
   $options:
+  - wrap: Fill the rows
+  - line: One line in the middle
+- SeparateTrayIconsLayout: auto
+  $name: Buttons from the Separate System Tray Icons mod
+  $description: Where that mod's sound, Bluetooth, network, Control Center and battery buttons go on a taskbar with two or more rows. Stacked buttons keep the one row hover and click area. Nothing changes while that mod is off.
+  $options:
+  - auto: Same as the notification area icons
   - wrap: Fill the rows
   - line: One line in the middle
 - TrayHighlight: icon
@@ -218,6 +234,8 @@ struct {
     // stay on one line, and the icons and clock are one row tall (false) or
     // as tall as the taskbar.
     std::atomic<bool> trayWrap;
+    // The same choice for the buttons of the Separate System Tray Icons mod.
+    std::atomic<bool> trayExtraWrap;
     std::atomic<bool> trayFullHighlight;
     std::atomic<bool> edgeResizeEnabled;
     std::atomic<int> edgeResizeGripPixels;
@@ -248,6 +266,14 @@ void LoadSettings() {
     g_settings.trayWrap =
         wcscmp(WindhawkUtils::StringSetting::make(L"TrayIconLayout"),
                L"line") != 0;
+    {
+        // "auto", also for a value that isn't there, follows TrayIconLayout.
+        auto extra =
+            WindhawkUtils::StringSetting::make(L"SeparateTrayIconsLayout");
+        g_settings.trayExtraWrap =
+            wcscmp(extra, L"wrap") == 0 ||
+            (wcscmp(extra, L"line") != 0 && g_settings.trayWrap);
+    }
     g_settings.trayFullHighlight =
         wcscmp(WindhawkUtils::StringSetting::make(L"TrayHighlight"),
                L"full") == 0;
@@ -452,6 +478,11 @@ struct TrackedElement {
     // fill the rows.
     winrt::event_token previewKeyToken{};
     winrt::event_token gettingFocusToken{};
+    // TrayItems only: the tray row that has the key and focus handlers for
+    // the stacked buttons of the Separate System Tray Icons mod.
+    winrt::weak_ref<wux::FrameworkElement> extraRow;
+    winrt::event_token extraKeyToken{};
+    winrt::event_token extraFocusToken{};
     // Repeater and TrayItems.
     double baseWidth = 0;
     double baseFrameWidth = 0;
@@ -1636,9 +1667,215 @@ wux::FrameworkElement FindTrayItemsRow(wux::FrameworkElement const& iconList) {
     return nullptr;
 }
 
+// The buttons of the Separate System Tray Icons mod (Asteski). That mod puts
+// them straight into the tray row, next to the clock, and finds them again by
+// this name prefix when it updates or removes them. So they stay where they
+// are, and the mod only changes their margins to stack them.
+bool IsSeparateTrayButton(wux::FrameworkElement const& element) {
+    std::wstring_view name = element.Name();
+    return name.starts_with(L"SeparateQuickSettingsXaml");
+}
+
+// A stacked button, with the margin it had before and the one the mod set.
+struct StackedButton {
+    winrt::weak_ref<wux::FrameworkElement> element;
+    wf::IInspectable savedMargin{nullptr};
+    wux::Thickness base{};
+    wux::Thickness applied{};
+};
+thread_local std::vector<StackedButton> g_stackedButtons;
+
+StackedButton* FindStackedButton(wux::FrameworkElement const& element) {
+    for (auto& button : g_stackedButtons) {
+        auto tracked = button.element.get();
+        if (tracked && tracked == element) {
+            return &button;
+        }
+    }
+    return nullptr;
+}
+
+bool SameThickness(wux::Thickness const& a, wux::Thickness const& b) {
+    return std::abs(a.Left - b.Left) < 0.01 && std::abs(a.Top - b.Top) < 0.01 &&
+           std::abs(a.Right - b.Right) < 0.01 &&
+           std::abs(a.Bottom - b.Bottom) < 0.01;
+}
+
+void PutBackStackedButton(StackedButton const& button) {
+    try {
+        auto element = button.element.get();
+        // A margin someone else set since then is newer, it stays.
+        if (element && SameThickness(element.Margin(), button.applied)) {
+            g_selfSetting = true;
+            PutBackLocalValue(element, wux::FrameworkElement::MarginProperty(),
+                              button.savedMargin);
+        }
+    } catch (...) {
+    }
+    g_selfSetting = false;
+}
+
+void ClearStackedButtons() {
+    if (g_stackedButtons.empty()) {
+        return;
+    }
+    for (auto const& button : g_stackedButtons) {
+        PutBackStackedButton(button);
+    }
+    Wh_Log(L"Separate tray buttons back on one line");
+    std::exchange(g_stackedButtons, {});
+}
+
+// The shown buttons of the other mod in tray order. Empty when there are none,
+// or when something else with a width sits between them.
+std::vector<wux::FrameworkElement> FindSeparateTrayButtons(
+    wux::FrameworkElement const& itemsRow) {
+    std::vector<wux::FrameworkElement> buttons;
+    bool gap = false;
+    int count = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
+    for (int i = 0; i < count; i++) {
+        auto child = wuxm::VisualTreeHelper::GetChild(itemsRow, i)
+                         .try_as<wux::FrameworkElement>();
+        if (!child || child.Visibility() != wux::Visibility::Visible) {
+            continue;
+        }
+        if (IsSeparateTrayButton(child)) {
+            if (gap) {
+                return {};
+            }
+            buttons.push_back(child);
+        } else if (!buttons.empty() && child.ActualWidth() > 0) {
+            gap = true;
+        }
+    }
+    return buttons;
+}
+
+// Stacks the buttons row by row from the top left, in as few columns as the
+// rows allow, each column as wide as its widest button. Every button but the
+// last takes no width in the tray row and is moved to its column by its left
+// margin, the last one takes the width of the whole block. The top and bottom
+// margins move a button up or down from the middle line. Margins are real
+// layout, so the hover and click area move with the button. Returns false when
+// the buttons stay on one line.
+bool StackSeparateTrayButtons(wux::FrameworkElement const& itemsRow) {
+    std::vector<wux::FrameworkElement> buttons;
+    if (TrayFullHeightOn() && g_settings.multirowLayout &&
+        g_settings.trayExtraWrap) {
+        buttons = FindSeparateTrayButtons(itemsRow);
+    }
+    if (buttons.size() < 2) {
+        ClearStackedButtons();
+        return false;
+    }
+
+    // Forget buttons that are gone or hidden now.
+    for (auto it = g_stackedButtons.begin(); it != g_stackedButtons.end();) {
+        auto element = it->element.get();
+        if (element && std::find(buttons.begin(), buttons.end(), element) !=
+                           buttons.end()) {
+            ++it;
+            continue;
+        }
+        PutBackStackedButton(*it);
+        it = g_stackedButtons.erase(it);
+    }
+
+    std::vector<wux::Thickness> bases;
+    std::vector<double> widths;
+    for (auto const& element : buttons) {
+        wux::Thickness base = element.Margin();
+        if (StackedButton* known = FindStackedButton(element)) {
+            if (SameThickness(base, known->applied)) {
+                base = known->base;
+            }
+        } else if (IsBinding(element.ReadLocalValue(
+                       wux::FrameworkElement::MarginProperty()))) {
+            ClearStackedButtons();
+            return false;
+        }
+        if (!(element.ActualWidth() > 0)) {
+            // Not laid out yet, LayoutUpdated calls this again.
+            return !g_stackedButtons.empty();
+        }
+        bases.push_back(base);
+        widths.push_back(element.ActualWidth() + base.Left + base.Right);
+    }
+
+    int rows = g_effectiveRows;
+    int total = static_cast<int>(buttons.size());
+    int columns = (total + rows - 1) / rows;
+    int usedRows = (total + columns - 1) / columns;
+    std::vector<double> columnWidths(columns, 0);
+    for (int i = 0; i < total; i++) {
+        columnWidths[i % columns] = std::max(columnWidths[i % columns],
+                                             widths[i]);
+    }
+    std::vector<double> columnLefts(columns, 0);
+    for (int c = 1; c < columns; c++) {
+        columnLefts[c] = columnLefts[c - 1] + columnWidths[c - 1];
+    }
+    double blockWidth = columnLefts[columns - 1] + columnWidths[columns - 1];
+    double rowHeight = g_settings.rowHeight;
+
+    bool changed = false;
+    for (int i = 0; i < total; i++) {
+        auto const& element = buttons[i];
+        wux::Thickness const& base = bases[i];
+        int column = i % columns;
+        double left = std::floor(columnLefts[column] +
+                                 (columnWidths[column] - widths[i]) / 2) +
+                      base.Left;
+        double down = (i / columns - (usedRows - 1) / 2.0) * rowHeight;
+        double slotWidth = i == total - 1 ? blockWidth : 0;
+        wux::Thickness margin{left, base.Top + down,
+                              slotWidth - element.ActualWidth() - left,
+                              base.Bottom - down};
+        StackedButton* known = FindStackedButton(element);
+        if (!known) {
+            StackedButton added;
+            added.element = winrt::make_weak(element);
+            added.savedMargin = element.ReadLocalValue(
+                wux::FrameworkElement::MarginProperty());
+            added.applied = element.Margin();
+            g_stackedButtons.push_back(std::move(added));
+            known = &g_stackedButtons.back();
+        } else if (!SameThickness(element.Margin(), known->applied)) {
+            // The other mod set a margin of its own, that's the one to
+            // restore from now on.
+            known->savedMargin = element.ReadLocalValue(
+                wux::FrameworkElement::MarginProperty());
+        }
+        known->base = base;
+        if (!SameThickness(element.Margin(), margin)) {
+            known->applied = margin;
+            g_selfSetting = true;
+            element.Margin(margin);
+            g_selfSetting = false;
+            changed = true;
+        } else {
+            known->applied = margin;
+        }
+    }
+    static thread_local int lastShape = 0;
+    int shape = total * 10000 + columns * 100 + usedRows;
+    if (changed && shape != lastShape) {
+        lastShape = shape;
+        Wh_Log(L"Separate tray buttons stacked: %d buttons in %d columns and"
+               L" %d rows, %.0f wide",
+               total, columns, usedRows, blockWidth);
+    }
+    return true;
+}
+
+void UpdateStackKeys(wux::FrameworkElement const& iconList,
+                     wux::FrameworkElement const& itemsRow,
+                     bool stacked);
+
 // Every item of the notification area but Show desktop gets one row of
 // height, centred, unless the full height highlight is on. With the icons
-// filling the rows the icon list sizes itself.
+// filling the rows the icon list sizes itself. Stacked buttons of the other
+// mod are always one row tall.
 void ApplyTraySlots(wux::FrameworkElement const& iconList, bool wrap) {
     auto itemsRow = FindTrayItemsRow(iconList);
     if (!itemsRow) {
@@ -1646,6 +1883,8 @@ void ApplyTraySlots(wux::FrameworkElement const& iconList, bool wrap) {
     }
     double rowHeight = g_settings.rowHeight;
     bool oneRow = !g_settings.trayFullHighlight;
+    bool stacked = StackSeparateTrayButtons(itemsRow);
+    UpdateStackKeys(iconList, itemsRow, stacked);
     int count = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
     for (int i = 0; i < count; i++) {
         auto child = wuxm::VisualTreeHelper::GetChild(itemsRow, i)
@@ -1655,7 +1894,7 @@ void ApplyTraySlots(wux::FrameworkElement const& iconList, bool wrap) {
         }
         bool keep = child.Name() == L"ShowDesktopStack" ||
                     (wrap && child == iconList);
-        if (oneRow && !keep) {
+        if (!keep && (oneRow || (stacked && FindStackedButton(child)))) {
             SetTraySlot(child, rowHeight);
         } else {
             ClearTraySlot(child);
@@ -1684,12 +1923,75 @@ wuxc::Control FindFocusableIn(wux::DependencyObject const& node, int depth) {
     return nullptr;
 }
 
+// Moves the focus out of a block of stacked items with XAML's own directional
+// move, started from the middle line at the edge of the block, with the block
+// left out. The quick settings button needs a move that comes with a direction
+// to put the focus on its first part and walk its parts in order. The search
+// stays inside the item of the tray row next to the block, or a full height
+// Show desktop can win it. edgeItem is the item of the tray row at the end of
+// the block that the move leaves through.
+void MoveFocusPast(wux::UIElement const& root,
+                   wux::FrameworkElement const& itemsRow,
+                   wux::DependencyObject const& edgeItem,
+                   wf::Rect const& block,
+                   bool next,
+                   wux::Input::KeyRoutedEventArgs const& args) {
+    wux::Input::FindNextElementOptions options;
+    options.SearchRoot(root);
+    options.ExclusionRect(block);
+    float hintX = next ? block.X + block.Width - 1 : block.X;
+    options.HintRect({hintX, block.Y + block.Height / 2 - 1, 1, 2});
+    auto direction = next ? wux::Input::FocusNavigationDirection::Right
+                          : wux::Input::FocusNavigationDirection::Left;
+    if (itemsRow) {
+        int rowCount = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
+        int at = -1;
+        for (int i = 0; i < rowCount; i++) {
+            if (wuxm::VisualTreeHelper::GetChild(itemsRow, i) == edgeItem) {
+                at = i;
+                break;
+            }
+        }
+        for (int i = at + (next ? 1 : -1); at >= 0 && i >= 0 && i < rowCount;
+             i += next ? 1 : -1) {
+            auto sibling = wuxm::VisualTreeHelper::GetChild(itemsRow, i)
+                               .try_as<wux::FrameworkElement>();
+            if (!sibling || sibling.Visibility() != wux::Visibility::Visible ||
+                !(sibling.ActualWidth() > 0) || !FindFocusableIn(sibling, 0)) {
+                continue;
+            }
+            if (IsSeparateTrayButton(sibling)) {
+                // The buttons of the Separate System Tray Icons mod have no
+                // parts to search, and a search inside one drops the focus
+                // out of the taskbar. The button takes the focus itself.
+                if (auto control = FindFocusableIn(sibling, 0)) {
+                    if (control.Focus(wux::FocusState::Keyboard)) {
+                        args.Handled(true);
+                    }
+                }
+            } else {
+                options.SearchRoot(sibling);
+                if (wux::Input::FocusManager::TryMoveFocus(direction,
+                                                           options)) {
+                    args.Handled(true);
+                }
+            }
+            break;
+        }
+    }
+    if (!args.Handled()) {
+        options.SearchRoot(root);
+        if (wux::Input::FocusManager::TryMoveFocus(direction, options)) {
+            args.Handled(true);
+        }
+    }
+}
+
 // With the icons in a grid, XAML moves the focus by position, so Right from
 // the first icon of a column jumped past the icons under it. Left and Right
 // move to the previous and next icon instead, as on one line. Past either
-// end, the focus first goes to the end icon nearest the middle line, where
-// the quick settings and the clock sit, and Windows then makes the move out
-// of the list itself, so its own buttons get the focus the way they expect.
+// end, the focus leaves the list from the middle line, where the quick
+// settings and the clock sit.
 void OnTrayIconsPreviewKeyDown(wux::FrameworkElement const& iconList,
                                wux::Input::KeyRoutedEventArgs const& args) {
     auto key = args.Key();
@@ -1759,58 +2061,17 @@ void OnTrayIconsPreviewKeyDown(wux::FrameworkElement const& iconList,
                next ? L"Right" : L"Left", index, count);
         return;
     }
-    // Past the last or first icon: XAML's own directional move, started from
-    // the middle line at the edge of the list, with the list left out. The
-    // quick settings button needs a move that comes with a direction to put
-    // the focus on its first part and walk its parts in order. The search
-    // stays inside the item next to the icon list, or a full height Show
-    // desktop can win it.
+    // Past the last or first icon.
     auto root = iconList.XamlRoot() ? iconList.XamlRoot().Content() : nullptr;
+    auto itemsRow = FindTrayItemsRow(iconList);
     if (!root) {
         return;
     }
     auto origin = iconList.TransformToVisual(root).TransformPoint({0, 0});
-    double width = iconList.ActualWidth();
-    double height = iconList.ActualHeight();
-    wux::Input::FindNextElementOptions options;
-    options.SearchRoot(root);
-    options.ExclusionRect({origin.X, origin.Y, static_cast<float>(width),
-                           static_cast<float>(height)});
-    float hintX = static_cast<float>(next ? origin.X + width - 1 : origin.X);
-    options.HintRect({hintX, static_cast<float>(origin.Y + height / 2 - 1), 1,
-                      2});
-    auto direction = next ? wux::Input::FocusNavigationDirection::Right
-                          : wux::Input::FocusNavigationDirection::Left;
-    if (auto itemsRow = FindTrayItemsRow(iconList)) {
-        int rowCount = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
-        int at = -1;
-        for (int i = 0; i < rowCount; i++) {
-            if (wuxm::VisualTreeHelper::GetChild(itemsRow, i) == iconList) {
-                at = i;
-                break;
-            }
-        }
-        for (int i = at + (next ? 1 : -1); at >= 0 && i >= 0 && i < rowCount;
-             i += next ? 1 : -1) {
-            auto sibling = wuxm::VisualTreeHelper::GetChild(itemsRow, i)
-                               .try_as<wux::FrameworkElement>();
-            if (!sibling || sibling.Visibility() != wux::Visibility::Visible ||
-                !(sibling.ActualWidth() > 0) || !FindFocusableIn(sibling, 0)) {
-                continue;
-            }
-            options.SearchRoot(sibling);
-            if (wux::Input::FocusManager::TryMoveFocus(direction, options)) {
-                args.Handled(true);
-            }
-            break;
-        }
-    }
-    if (!args.Handled()) {
-        options.SearchRoot(root);
-        if (wux::Input::FocusManager::TryMoveFocus(direction, options)) {
-            args.Handled(true);
-        }
-    }
+    wf::Rect list{origin.X, origin.Y,
+                  static_cast<float>(iconList.ActualWidth()),
+                  static_cast<float>(iconList.ActualHeight())};
+    MoveFocusPast(root, itemsRow, iconList, list, next, args);
     Wh_Log(L"Tray key %s from icon %d of %d: out of the list %s",
            next ? L"Right" : L"Left", index, count,
            args.Handled() ? L"moved" : L"left to Windows");
@@ -1867,6 +2128,209 @@ void OnTrayIconsGettingFocus(wux::FrameworkElement const& iconList,
     }
 }
 
+// The item of the tray row that holds the element, when it's a stacked button.
+wux::FrameworkElement StackedButtonAbove(wux::FrameworkElement const& itemsRow,
+                                         wux::DependencyObject node) {
+    for (int depth = 0; node && depth < 12; depth++) {
+        auto parent = wuxm::VisualTreeHelper::GetParent(node);
+        if (parent == itemsRow) {
+            auto element = node.try_as<wux::FrameworkElement>();
+            return element && FindStackedButton(element) ? element : nullptr;
+        }
+        node = parent;
+    }
+    return nullptr;
+}
+
+// Left and Right on the stacked buttons of the other mod, in their one line
+// order, the same way as on the stacked icons.
+void OnStackedButtonKeyDown(wux::FrameworkElement const& itemsRow,
+                            wux::Input::KeyRoutedEventArgs const& args) {
+    auto key = args.Key();
+    bool next = key == winrt::Windows::System::VirtualKey::Right;
+    if (!next && key != winrt::Windows::System::VirtualKey::Left) {
+        return;
+    }
+    auto source = args.OriginalSource().try_as<wux::DependencyObject>();
+    auto current = source ? StackedButtonAbove(itemsRow, source) : nullptr;
+    if (!current) {
+        return;
+    }
+    auto buttons = FindSeparateTrayButtons(itemsRow);
+    auto found = std::find(buttons.begin(), buttons.end(), current);
+    if (found == buttons.end()) {
+        return;
+    }
+    int count = static_cast<int>(buttons.size());
+    int index = static_cast<int>(found - buttons.begin());
+    for (int i = index + (next ? 1 : -1); i >= 0 && i < count;
+         i += next ? 1 : -1) {
+        if (auto control = FindFocusableIn(buttons[i], 0)) {
+            if (control.Focus(wux::FocusState::Keyboard)) {
+                args.Handled(true);
+            }
+            Wh_Log(L"Tray key %s from stacked button %d of %d: next button",
+                   next ? L"Right" : L"Left", index, count);
+            return;
+        }
+    }
+    auto root = itemsRow.XamlRoot() ? itemsRow.XamlRoot().Content() : nullptr;
+    if (!root) {
+        return;
+    }
+    float left = 0, top = 0, right = 0, bottom = 0;
+    for (int i = 0; i < count; i++) {
+        auto origin = buttons[i].TransformToVisual(root).TransformPoint({0, 0});
+        float x = origin.X + static_cast<float>(buttons[i].ActualWidth());
+        float y = origin.Y + static_cast<float>(buttons[i].ActualHeight());
+        left = i ? std::min(left, origin.X) : origin.X;
+        top = i ? std::min(top, origin.Y) : origin.Y;
+        right = i ? std::max(right, x) : x;
+        bottom = i ? std::max(bottom, y) : y;
+    }
+    wf::Rect block{left, top, right - left, bottom - top};
+    MoveFocusPast(root, itemsRow, next ? buttons.back() : buttons.front(),
+                  block, next, args);
+    Wh_Log(L"Tray key %s from stacked button %d of %d: out of the buttons %s",
+           next ? L"Right" : L"Left", index, count,
+           args.Handled() ? L"moved" : L"left to Windows");
+}
+
+// The place in the tray row of the item that holds the element, or -1.
+int TrayRowPlace(wux::FrameworkElement const& itemsRow,
+                 wux::DependencyObject node) {
+    for (int depth = 0; node && depth < 12; depth++) {
+        auto parent = wuxm::VisualTreeHelper::GetParent(node);
+        if (parent == itemsRow) {
+            int count = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
+            for (int i = 0; i < count; i++) {
+                if (wuxm::VisualTreeHelper::GetChild(itemsRow, i) == node) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        node = parent;
+    }
+    return -1;
+}
+
+// Coming into the stacked buttons with Left lands on the last one and with
+// Right on the first one, as on one line. A move by position that jumps over
+// them, like Left from the clock to the notification area icons, lands on them
+// too.
+void OnStackedButtonsGettingFocus(wux::FrameworkElement const& itemsRow,
+                                  wux::Input::GettingFocusEventArgs const& args) {
+    auto direction = args.Direction();
+    bool fromRight = direction == wux::Input::FocusNavigationDirection::Left;
+    if (!fromRight &&
+        direction != wux::Input::FocusNavigationDirection::Right) {
+        return;
+    }
+    auto target = args.NewFocusedElement();
+    auto old = args.OldFocusedElement();
+    // A move inside the buttons keeps its target.
+    if (!target || (old && StackedButtonAbove(itemsRow, old))) {
+        return;
+    }
+    auto buttons = FindSeparateTrayButtons(itemsRow);
+    if (buttons.empty()) {
+        return;
+    }
+    if (!StackedButtonAbove(itemsRow, target)) {
+        int first = TrayRowPlace(itemsRow, buttons.front());
+        int last = TrayRowPlace(itemsRow, buttons.back());
+        int from = old ? TrayRowPlace(itemsRow, old) : -1;
+        int to = TrayRowPlace(itemsRow, target);
+        bool jumped = from >= 0 && to >= 0 &&
+                      (fromRight ? from > last && to < first
+                                 : from < first && to > last);
+        if (!jumped) {
+            return;
+        }
+    }
+    int count = static_cast<int>(buttons.size());
+    for (int k = 0; k < count; k++) {
+        int i = fromRight ? count - 1 - k : k;
+        if (auto control = FindFocusableIn(buttons[i], 0)) {
+            if (control != target) {
+                args.TrySetNewFocusedElement(control);
+            }
+            return;
+        }
+    }
+}
+
+void DetachStackKeys(TrackedElement& entry) {
+    try {
+        if (auto row = entry.extraRow.get()) {
+            if (entry.extraKeyToken) {
+                row.PreviewKeyDown(entry.extraKeyToken);
+            }
+            if (entry.extraFocusToken) {
+                row.GettingFocus(entry.extraFocusToken);
+            }
+        }
+    } catch (...) {
+        Wh_Log(L"Untrack error %08X", winrt::to_hresult());
+    }
+    entry.extraRow = nullptr;
+    entry.extraKeyToken = {};
+    entry.extraFocusToken = {};
+}
+
+// The tray row gets the key and focus handlers while buttons are stacked.
+void UpdateStackKeys(wux::FrameworkElement const& iconList,
+                     wux::FrameworkElement const& itemsRow,
+                     bool stacked) {
+    TrackedElement* entry = nullptr;
+    for (auto& tracked : g_tracked) {
+        if (tracked.kind == ElementKind::TrayItems &&
+            tracked.element.get() == iconList) {
+            entry = &tracked;
+            break;
+        }
+    }
+    if (!entry) {
+        return;
+    }
+    if (!stacked || (entry->extraKeyToken && entry->extraRow.get() != itemsRow)) {
+        DetachStackKeys(*entry);
+    }
+    if (!stacked || entry->extraKeyToken) {
+        return;
+    }
+    entry->extraRow = winrt::make_weak(itemsRow);
+    entry->extraKeyToken = itemsRow.PreviewKeyDown(
+        [](wf::IInspectable const& sender,
+           wux::Input::KeyRoutedEventArgs const& args) {
+            if (g_unloading) {
+                return;
+            }
+            try {
+                if (auto row = sender.try_as<wux::FrameworkElement>()) {
+                    OnStackedButtonKeyDown(row, args);
+                }
+            } catch (...) {
+                Wh_Log(L"Tray key error %08X", winrt::to_hresult());
+            }
+        });
+    entry->extraFocusToken = itemsRow.GettingFocus(
+        [](wux::UIElement const& sender,
+           wux::Input::GettingFocusEventArgs const& args) {
+            if (g_unloading) {
+                return;
+            }
+            try {
+                if (auto row = sender.try_as<wux::FrameworkElement>()) {
+                    OnStackedButtonsGettingFocus(row, args);
+                }
+            } catch (...) {
+                Wh_Log(L"Tray focus error %08X", winrt::to_hresult());
+            }
+        });
+}
+
 void UndoTrayIconRows(TrackedElement& entry,
                       wux::FrameworkElement const& element) {
     if (entry.trayRows != 0) {
@@ -1887,6 +2351,8 @@ void ApplyTrayRows(TrackedElement& entry) {
     if (!TrayFullHeightOn()) {
         if (entry.rowsApplied) {
             UndoTrayIconRows(entry, element);
+            DetachStackKeys(entry);
+            ClearStackedButtons();
             ClearAllTraySlots();
             entry.rowsApplied = false;
         }
@@ -2110,6 +2576,8 @@ void TrackElement(InstanceHandle handle,
 }
 
 void UntrackEntry(TrackedElement& entry, bool restore) {
+    // The tray row can outlive the icon list, so its handlers go first.
+    DetachStackKeys(entry);
     auto element = entry.element.get();
     if (!element) {
         return;
@@ -2156,6 +2624,8 @@ void ForgetHandle(InstanceHandle handle) {
             UntrackEntry(*it, /*restore=*/false);
             if (it->kind == ElementKind::Repeater) {
                 ClearRowTransforms();
+            } else if (it->kind == ElementKind::TrayItems) {
+                ClearStackedButtons();
             }
             g_tracked.erase(it);
             return;
@@ -2245,6 +2715,7 @@ void WINAPI RestoreAllForCurrentThread(PVOID) {
         }
     }
     ClearRowTransforms();
+    ClearStackedButtons();
     ClearAllTraySlots();
     // std::exchange frees the memory too, clear() would keep it.
     std::exchange(g_tracked, {});
