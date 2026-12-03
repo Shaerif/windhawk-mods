@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.25
+// @version         0.1.26
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -49,7 +49,9 @@ published PDB files for a new taskbar build.
   notification area icons fill the rows as well, the arrow for hidden icons,
   the icons, the language indicator and those buttons share one grid with the
   clock on the right. A wide item like the battery with its percentage takes
-  two places. A setting can keep the buttons on one line instead.
+  two places. The grid also uses the rows that are free above and below the
+  clock, so it gets narrower again. The clock doesn't move or change size. A
+  setting turns that off, and another one keeps the buttons on one line.
 
 ## Limits
 - The drag grip is for the primary taskbar, and only while it's horizontal.
@@ -101,6 +103,8 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.26: The shared grid goes on above and below the clock, in the rows the
+  clock doesn't reach into. A new setting turns this off.
 - v0.1.25: With the Separate System Tray Icons mod on and everything filling
   the rows, the notification area is packed into one grid with no empty
   columns, so it gets much narrower.
@@ -174,6 +178,9 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
   - auto: Same as the notification area icons
   - wrap: Fill the rows
   - line: One line in the middle
+- FillAroundClock: true
+  $name: Use the rows above and below the clock
+  $description: With the shared grid of the Separate System Tray Icons mod, icons also go into the rows that are free above and below the clock and notification bell, so the notification area gets narrower. The clock keeps its place and size. A row counts as free when the clock doesn't reach into it, which takes 3 rows or more and the icon size highlight.
 - TrayHighlight: icon
   $name: Notification area highlight
   $description: How tall the hover and click area of the notification area icons and the clock is on a taller taskbar. Show desktop always fills the full height.
@@ -242,6 +249,8 @@ struct {
     std::atomic<bool> trayWrap;
     // The same choice for the buttons of the Separate System Tray Icons mod.
     std::atomic<bool> trayExtraWrap;
+    // The shared grid also uses the free rows above and below the clock.
+    std::atomic<bool> fillAroundClock;
     std::atomic<bool> trayFullHighlight;
     std::atomic<bool> edgeResizeEnabled;
     std::atomic<int> edgeResizeGripPixels;
@@ -280,6 +289,7 @@ void LoadSettings() {
             wcscmp(extra, L"wrap") == 0 ||
             (wcscmp(extra, L"line") != 0 && g_settings.trayWrap);
     }
+    g_settings.fillAroundClock = Wh_GetIntSetting(L"FillAroundClock") != 0;
     g_settings.trayFullHighlight =
         wcscmp(WindhawkUtils::StringSetting::make(L"TrayHighlight"),
                L"full") == 0;
@@ -1907,33 +1917,49 @@ struct GridItem {
     int column = 0;
 };
 
+// The shape of the shared grid: columns left of the clock, and the columns
+// that go on over the clock in the rows it leaves free.
+struct GridShape {
+    int columns = 0;
+    int extra = 0;
+    std::vector<bool> freeRows;
+};
+
 // Puts the items in order, each in the first free run of cells that holds it,
 // row by row from the top left, so a narrow item can fill a hole before a wide
-// one. Returns the fewest columns that take them all.
-int PackGrid(std::vector<GridItem>& items, int rows) {
+// one. A free row is longer by the columns over the clock. Sets the fewest
+// columns left of the clock that take all the items.
+void PackGrid(std::vector<GridItem>& items, int rows, GridShape& shape) {
     int cells = 0;
     int widest = 1;
     for (auto const& item : items) {
         cells += item.span;
         widest = std::max(widest, item.span);
     }
-    for (int columns = std::max(widest, (cells + rows - 1) / rows);; columns++) {
-        std::vector<bool> used(rows * columns);
+    int first = shape.extra > 0 ? 0
+                                : std::max(widest, (cells + rows - 1) / rows);
+    for (int columns = first;; columns++) {
+        int stride = columns + shape.extra;
+        std::vector<bool> used(rows * stride);
         bool fits = true;
         for (auto& item : items) {
             bool placed = false;
-            for (int cell = 0; cell < rows * columns && !placed; cell++) {
-                if (cell % columns + item.span > columns) {
+            for (int cell = 0; cell < rows * stride && !placed; cell++) {
+                int length = columns + (shape.extra > 0 &&
+                                                shape.freeRows[cell / stride]
+                                            ? shape.extra
+                                            : 0);
+                if (cell % stride + item.span > length) {
                     continue;
                 }
-                auto first = used.begin() + cell;
-                if (std::find(first, first + item.span, true) !=
-                    first + item.span) {
+                auto start = used.begin() + cell;
+                if (std::find(start, start + item.span, true) !=
+                    start + item.span) {
                     continue;
                 }
-                std::fill(first, first + item.span, true);
-                item.row = cell / columns;
-                item.column = cell % columns;
+                std::fill(start, start + item.span, true);
+                item.row = cell / stride;
+                item.column = cell % stride;
                 placed = true;
             }
             if (!placed) {
@@ -1942,32 +1968,72 @@ int PackGrid(std::vector<GridItem>& items, int rows) {
             }
         }
         if (fits || columns >= cells) {
-            return columns;
+            shape.columns = columns;
+            return;
         }
+    }
+}
+
+// The places above and below the clock and notification bell button: how many
+// columns fit over it, and which rows it doesn't reach into. The button is
+// centred and one row tall unless the full height highlight is on, so with 3
+// rows or more the outer rows are free. Nothing is moved or resized.
+void FindRoomAroundClock(wux::FrameworkElement const& itemsRow,
+                         wux::FrameworkElement const& clock,
+                         int rows,
+                         double cellWidth,
+                         GridShape& shape) {
+    if (!g_settings.fillAroundClock || !clock ||
+        clock.Visibility() != wux::Visibility::Visible ||
+        !(clock.ActualWidth() > 0) || !(clock.ActualHeight() > 0)) {
+        return;
+    }
+    wux::Thickness margin = clock.Margin();
+    int extra = static_cast<int>(
+        std::floor((margin.Left + clock.ActualWidth() + 0.5) / cellWidth));
+    if (extra < 1) {
+        return;
+    }
+    double rowHeight = g_settings.rowHeight;
+    double top = clock.TransformToVisual(itemsRow).TransformPoint({0, 0}).Y -
+                 (itemsRow.ActualHeight() - rows * rowHeight) / 2;
+    double bottom = top + clock.ActualHeight();
+    std::vector<bool> freeRows(rows);
+    bool any = false;
+    for (int r = 0; r < rows; r++) {
+        freeRows[r] = (r + 1) * rowHeight <= top + 0.5 ||
+                      r * rowHeight >= bottom - 0.5;
+        any = any || freeRows[r];
+    }
+    if (any) {
+        shape.extra = extra;
+        shape.freeRows = std::move(freeRows);
     }
 }
 
 // Lists everything left of the clock in tray order: the chevron, each
 // notification area icon, the language and other system items, and the buttons
 // of the Separate System Tray Icons mod. Only with that mod on and both it and
-// the icons filling two or more rows. Returns the column count, or 0 when
-// there's no shared grid.
-int PlanTrayGrid(wux::FrameworkElement const& iconList,
-                 double cellWidth,
-                 std::vector<GridItem>& items) {
+// the icons filling two or more rows. False when there's no shared grid.
+bool PlanTrayGrid(wux::FrameworkElement const& iconList,
+                  double cellWidth,
+                  std::vector<GridItem>& items,
+                  GridShape& shape) {
     items.clear();
+    shape = {};
     int rows = g_effectiveRows;
     if (rows < 2 || cellWidth <= 0 || !TrayFullHeightOn() ||
         !g_settings.multirowLayout || !g_settings.trayWrap ||
         !g_settings.trayExtraWrap) {
-        return 0;
+        return false;
     }
     auto itemsRow = FindTrayItemsRow(iconList);
     if (!itemsRow) {
-        return 0;
+        return false;
     }
     bool otherMod = false;
     bool list = false;
+    wux::FrameworkElement clock{nullptr};
     int count = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
     for (int i = 0; i < count; i++) {
         auto child = wuxm::VisualTreeHelper::GetChild(itemsRow, i)
@@ -1978,6 +2044,9 @@ int PlanTrayGrid(wux::FrameworkElement const& iconList,
         auto name = child.Name();
         // The clock and Show desktop stay on the right.
         if (name == L"NotificationCenterButton" || name == L"ShowDesktopStack") {
+            if (name == L"NotificationCenterButton") {
+                clock = child;
+            }
             break;
         }
         if (child.Visibility() != wux::Visibility::Visible) {
@@ -1988,7 +2057,7 @@ int PlanTrayGrid(wux::FrameworkElement const& iconList,
             auto panel =
                 itemsControl ? itemsControl.ItemsPanelRoot() : nullptr;
             if (!panel) {
-                return 0;
+                return false;
             }
             int icons = wuxm::VisualTreeHelper::GetChildrenCount(panel);
             for (int k = 0; k < icons; k++) {
@@ -2006,7 +2075,7 @@ int PlanTrayGrid(wux::FrameworkElement const& iconList,
         }
         wux::Thickness base{};
         if (!GetBaseMargin(child, base)) {
-            return 0;
+            return false;
         }
         otherMod = otherMod || IsSeparateTrayButton(child);
         double width = child.ActualWidth() + base.Left + base.Right;
@@ -2017,23 +2086,32 @@ int PlanTrayGrid(wux::FrameworkElement const& iconList,
     }
     // The last item of the tray row carries the width of the grid.
     if (!otherMod || !list || items.empty() || items.back().icon) {
-        return 0;
+        return false;
     }
-    return PackGrid(items, rows);
+    FindRoomAroundClock(itemsRow, clock, rows, cellWidth, shape);
+    PackGrid(items, rows, shape);
+    return true;
+}
+
+// The columns of the icon list's own grid.
+int ListColumns(GridShape const& shape) {
+    return std::max(1, shape.columns + shape.extra);
 }
 
 // Moves everything into its cell. Items of the tray row, the icon list among
 // them, take no width, and the last one takes the width of the whole grid. The
-// icons move out of their place in the list the same way. Only margins change,
+// icons move out of their place in the list the same way. Cells past the
+// columns left of the clock land above or below the clock. Only margins change,
 // so hover and click areas move along. Returns false when there's no shared
 // grid.
 bool ApplyTrayGrid(wux::FrameworkElement const& iconList, double cellWidth) {
     std::vector<GridItem> items;
-    int columns = PlanTrayGrid(iconList, cellWidth, items);
+    GridShape shape;
+    bool planned = PlanTrayGrid(iconList, cellWidth, items, shape);
     auto itemsControl = iconList.try_as<wuxc::ItemsControl>();
     auto panel = itemsControl ? itemsControl.ItemsPanelRoot() : nullptr;
     wux::Thickness listBase{};
-    if (columns == 0 || !panel || !GetBaseMargin(iconList, listBase)) {
+    if (!planned || !panel || !GetBaseMargin(iconList, listBase)) {
         return false;
     }
     std::vector<wux::FrameworkElement> keep{iconList};
@@ -2052,13 +2130,21 @@ bool ApplyTrayGrid(wux::FrameworkElement const& iconList, double cellWidth) {
 
     int rows = g_effectiveRows;
     double rowHeight = g_settings.rowHeight;
-    double gridWidth = columns * cellWidth;
+    // The width the grid takes in the tray row, and the width of the icon
+    // list, which also covers the columns over the clock.
+    double gridWidth = shape.columns * cellWidth;
+    double listWidth = ListColumns(shape) * cellWidth;
+    // The rows above and below the clock only line up with the grid when the
+    // grid keeps all the rows.
+    if (shape.extra > 0) {
+        usedRows = rows;
+    }
     // The icon list is as tall as all the rows.
     double top = (rows - usedRows) * rowHeight / 2;
     auto panelOrigin = panel.TransformToVisual(iconList).TransformPoint({0, 0});
     bool changed = SetStackedMargin(
         iconList, listBase,
-        {listBase.Left, listBase.Top, -gridWidth - listBase.Left,
+        {listBase.Left, listBase.Top, -listWidth - listBase.Left,
          listBase.Bottom});
     int icons = 0;
     for (size_t i = 0; i < items.size(); i++) {
@@ -2092,14 +2178,14 @@ bool ApplyTrayGrid(wux::FrameworkElement const& iconList, double cellWidth) {
     }
     g_trayGrid = true;
     static thread_local int lastShape = 0;
-    int shape = static_cast<int>(items.size()) * 10000 + columns * 100 +
-                usedRows;
-    if (changed && shape != lastShape) {
-        lastShape = shape;
+    int logged = static_cast<int>(items.size()) * 10000 + shape.columns * 100 +
+                 shape.extra * 20 + usedRows;
+    if (changed && logged != lastShape) {
+        lastShape = logged;
         Wh_Log(L"Notification area packed: %d icons and %d other items in %d"
-               L" columns and %d rows, %.0f wide",
-               icons, static_cast<int>(items.size()) - icons, columns,
-               usedRows, gridWidth);
+               L" columns and %d rows, %.0f wide, %d columns over the clock",
+               icons, static_cast<int>(items.size()) - icons, shape.columns,
+               usedRows, gridWidth, shape.extra);
     }
     return true;
 }
@@ -2505,6 +2591,23 @@ void OnTrayGridKeyDown(wux::FrameworkElement const& itemsRow,
             break;
         }
     }
+    // Places over the clock would put the clock inside the block that the
+    // search leaves out, so the block ends where the clock starts.
+    int rowChildren = wuxm::VisualTreeHelper::GetChildrenCount(itemsRow);
+    for (int k = 0; k < rowChildren; k++) {
+        auto child = wuxm::VisualTreeHelper::GetChild(itemsRow, k)
+                         .try_as<wux::FrameworkElement>();
+        if (!child || child.Name() != L"NotificationCenterButton" ||
+            !(child.ActualWidth() > 0)) {
+            continue;
+        }
+        float clockX = child.TransformToVisual(root).TransformPoint({0, 0}).X;
+        if (right > clockX + 0.5f) {
+            right = clockX;
+            left = std::min(left, right - 1);
+        }
+        break;
+    }
     MoveFocusPast(root, itemsRow, edge, {left, top, right - left, bottom - top},
                   next, args);
     Wh_Log(L"Tray key %s from grid item %d of %d: out of the grid %s",
@@ -2793,8 +2896,9 @@ void ApplyTrayRows(TrackedElement& entry) {
     // With the other mod's buttons in the same grid, it sets the columns.
     double iconWidth = std::ceil(entry.baseWidth);
     std::vector<GridItem> gridItems;
-    if (int shared = PlanTrayGrid(element, iconWidth, gridItems)) {
-        columns = shared;
+    GridShape shape;
+    if (PlanTrayGrid(element, iconWidth, gridItems, shape)) {
+        columns = ListColumns(shape);
     }
 
     // The icon list fills the rows itself, so it can't keep a one row slot.
