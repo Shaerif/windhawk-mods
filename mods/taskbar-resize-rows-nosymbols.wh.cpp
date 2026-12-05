@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.26
+// @version         0.1.27
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -103,6 +103,9 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.27: With the Separate System Tray Icons mod on, a notification area
+  layout that doesn't settle now pauses for a few seconds. Before, it could end
+  explorer over and over.
 - v0.1.26: The shared grid goes on above and below the clock, in the rows the
   clock doesn't reach into. A new setting turns this off.
 - v0.1.25: With the Separate System Tray Icons mod on and everything filling
@@ -1703,6 +1706,35 @@ thread_local std::vector<StackedButton> g_stackedButtons;
 // The notification area icons and those buttons share one grid.
 thread_local bool g_trayGrid;
 
+// Margins that change again on every layout pass end explorer with XAML's
+// layout cycle error. Tray changes need a few changing passes a second, so past
+// this many the margins are left as they are for a while and layout settles.
+constexpr int kMaxStackChangesPerSecond = 30;
+constexpr ULONGLONG kStackPauseMs = 5000;
+thread_local ULONGLONG g_stackWindowStart;
+thread_local int g_stackChanges;
+thread_local ULONGLONG g_stackPausedUntil;
+
+bool StackingPaused() {
+    return GetTickCount64() < g_stackPausedUntil;
+}
+
+// Counts a pass that changed margins.
+void CountStackChange() {
+    ULONGLONG now = GetTickCount64();
+    if (now - g_stackWindowStart >= 1000) {
+        g_stackWindowStart = now;
+        g_stackChanges = 0;
+    }
+    if (++g_stackChanges >= kMaxStackChangesPerSecond) {
+        g_stackChanges = 0;
+        g_stackPausedUntil = now + kStackPauseMs;
+        Wh_Log(L"The notification area layout doesn't settle, leaving it as it"
+               L" is for %d seconds",
+               static_cast<int>(kStackPauseMs / 1000));
+    }
+}
+
 StackedButton* FindStackedButton(wux::FrameworkElement const& element) {
     for (auto& button : g_stackedButtons) {
         auto tracked = button.element.get();
@@ -1846,6 +1878,9 @@ bool StackSeparateTrayButtons(wux::FrameworkElement const& itemsRow) {
         ClearStackedButtons();
         return false;
     }
+    if (StackingPaused()) {
+        return !g_stackedButtons.empty();
+    }
 
     ForgetOtherStacked(buttons);
 
@@ -1895,6 +1930,9 @@ bool StackSeparateTrayButtons(wux::FrameworkElement const& itemsRow) {
                               slotWidth - element.ActualWidth() - left,
                               base.Bottom - down};
         changed |= SetStackedMargin(element, base, margin);
+    }
+    if (changed) {
+        CountStackChange();
     }
     static thread_local int lastShape = 0;
     int shape = total * 10000 + columns * 100 + usedRows;
@@ -2114,6 +2152,9 @@ bool ApplyTrayGrid(wux::FrameworkElement const& iconList, double cellWidth) {
     if (!planned || !panel || !GetBaseMargin(iconList, listBase)) {
         return false;
     }
+    if (StackingPaused()) {
+        return true;
+    }
     std::vector<wux::FrameworkElement> keep{iconList};
     std::vector<wux::Thickness> bases;
     int usedRows = 1;
@@ -2177,6 +2218,9 @@ bool ApplyTrayGrid(wux::FrameworkElement const& iconList, double cellWidth) {
                                      base.Bottom - down});
     }
     g_trayGrid = true;
+    if (changed) {
+        CountStackChange();
+    }
     static thread_local int lastShape = 0;
     int logged = static_cast<int>(items.size()) * 10000 + shape.columns * 100 +
                  shape.extra * 20 + usedRows;
