@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.28
+// @version         0.1.29
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -105,6 +105,9 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.29: The shared notification area layout is worked out only from sizes it
+  can't change itself, so it settles. Replacing the icon panel is covered by
+  the same pause as the margins.
 - v0.1.28: A Changelog link at the top of this page jumps to this list.
 - v0.1.27: With the Separate System Tray Icons mod on, a notification area
   layout that doesn't settle now pauses for a few seconds. Before, it could end
@@ -1704,6 +1707,9 @@ struct StackedButton {
     wf::IInspectable savedMargin{nullptr};
     wux::Thickness base{};
     wux::Thickness applied{};
+    // The width the layout was worked out from, 0 for icons.
+    double width = 0;
+    int rebases = 0;
 };
 thread_local std::vector<StackedButton> g_stackedButtons;
 // The notification area icons and those buttons share one grid.
@@ -1805,12 +1811,48 @@ std::vector<wux::FrameworkElement> FindSeparateTrayButtons(
     return buttons;
 }
 
+// The layout is worked out only from values the mod's own margins can't
+// change, so it settles. Two things could still move them. Rounding at scales
+// like 150% can shift a size or a position by under a DIP, so differences that
+// small are ignored. And another mod can set a margin of its own on the same
+// element (Separate System Tray Icons does with its icon padding). Its margin
+// is taken as the element's own, but only a few times for one element, so a
+// margin that keeps changing can't keep changing the layout.
+constexpr int kMaxRebases = 3;
+constexpr double kWidthSlack = 1.0;
+constexpr double kMarginSlack = 0.75;
+
+bool NearThickness(wux::Thickness const& a, wux::Thickness const& b) {
+    return std::abs(a.Left - b.Left) < kMarginSlack &&
+           std::abs(a.Top - b.Top) < kMarginSlack &&
+           std::abs(a.Right - b.Right) < kMarginSlack &&
+           std::abs(a.Bottom - b.Bottom) < kMarginSlack;
+}
+
+// The element's width, as it was last used unless it really changed.
+double NaturalWidth(wux::FrameworkElement const& element) {
+    double width = element.ActualWidth();
+    StackedButton* known = FindStackedButton(element);
+    if (known && known->width > 0 &&
+        std::abs(width - known->width) <= kWidthSlack) {
+        return known->width;
+    }
+    return width;
+}
+
+void RememberWidth(wux::FrameworkElement const& element, double width) {
+    if (StackedButton* known = FindStackedButton(element)) {
+        known->width = width;
+    }
+}
+
 // The margin the element had before the mod changed it. False for a bound
 // margin, which is Windows' own and stays as it is.
 bool GetBaseMargin(wux::FrameworkElement const& element, wux::Thickness& base) {
     base = element.Margin();
     if (StackedButton* known = FindStackedButton(element)) {
-        if (SameThickness(base, known->applied)) {
+        if (SameThickness(base, known->applied) ||
+            known->rebases >= kMaxRebases) {
             base = known->base;
         }
         return true;
@@ -1825,19 +1867,29 @@ bool SetStackedMargin(wux::FrameworkElement const& element,
                       wux::Thickness const& base,
                       wux::Thickness const& margin) {
     StackedButton* known = FindStackedButton(element);
-    if (!known) {
-        StackedButton added;
-        added.element = winrt::make_weak(element);
-        added.savedMargin =
+    bool added = !known;
+    if (added) {
+        StackedButton button;
+        button.element = winrt::make_weak(element);
+        button.savedMargin =
             element.ReadLocalValue(wux::FrameworkElement::MarginProperty());
-        added.applied = element.Margin();
-        g_stackedButtons.push_back(std::move(added));
+        button.applied = element.Margin();
+        button.base = base;
+        g_stackedButtons.push_back(std::move(button));
         known = &g_stackedButtons.back();
     } else if (!SameThickness(element.Margin(), known->applied)) {
         // Someone else set a margin of their own, that's the one to restore
         // from now on.
         known->savedMargin =
             element.ReadLocalValue(wux::FrameworkElement::MarginProperty());
+    }
+    else if (NearThickness(margin, known->applied)) {
+        return false;
+    }
+    if (!added && !SameThickness(base, known->base) &&
+        ++known->rebases == kMaxRebases) {
+        Wh_Log(L"The margin of %s keeps changing, keeping the layout as it is",
+               std::wstring(element.Name()).c_str());
     }
     known->base = base;
     known->applied = margin;
@@ -1900,7 +1952,7 @@ bool StackSeparateTrayButtons(wux::FrameworkElement const& itemsRow) {
             return !g_stackedButtons.empty();
         }
         bases.push_back(base);
-        widths.push_back(element.ActualWidth() + base.Left + base.Right);
+        widths.push_back(NaturalWidth(element) + base.Left + base.Right);
     }
 
     int rows = g_effectiveRows;
@@ -1929,10 +1981,11 @@ bool StackSeparateTrayButtons(wux::FrameworkElement const& itemsRow) {
                       base.Left;
         double down = (i / columns - (usedRows - 1) / 2.0) * rowHeight;
         double slotWidth = i == total - 1 ? blockWidth : 0;
-        wux::Thickness margin{left, base.Top + down,
-                              slotWidth - element.ActualWidth() - left,
+        double width = widths[i] - base.Left - base.Right;
+        wux::Thickness margin{left, base.Top + down, slotWidth - width - left,
                               base.Bottom - down};
         changed |= SetStackedMargin(element, base, margin);
+        RememberWidth(element, width);
     }
     if (changed) {
         CountStackChange();
@@ -2119,7 +2172,7 @@ bool PlanTrayGrid(wux::FrameworkElement const& iconList,
             return false;
         }
         otherMod = otherMod || IsSeparateTrayButton(child);
-        double width = child.ActualWidth() + base.Left + base.Right;
+        double width = NaturalWidth(child) + base.Left + base.Right;
         // 2 spare pixels, so rounding doesn't cost a cell.
         int span = std::max(
             1, static_cast<int>(std::ceil((width - 2) / cellWidth)));
@@ -2157,6 +2210,19 @@ bool ApplyTrayGrid(wux::FrameworkElement const& iconList, double cellWidth) {
     }
     if (StackingPaused()) {
         return true;
+    }
+    // A new icon panel has no places for its icons until it's arranged, and
+    // offsets worked out before that are far off. LayoutUpdated calls this
+    // again.
+    for (auto const& item : items) {
+        if (!item.icon) {
+            continue;
+        }
+        auto slot =
+            wuxc::Primitives::LayoutInformation::GetLayoutSlot(item.element);
+        if (slot.Width <= 0 && slot.Height <= 0) {
+            return true;
+        }
     }
     std::vector<wux::FrameworkElement> keep{iconList};
     std::vector<wux::Thickness> bases;
@@ -2206,7 +2272,7 @@ bool ApplyTrayGrid(wux::FrameworkElement const& iconList, double cellWidth) {
             icons++;
             continue;
         }
-        double width = item.element.ActualWidth();
+        double width = NaturalWidth(item.element);
         double left = std::floor(
                           item.column * cellWidth +
                           (item.span * cellWidth - width - base.Left -
@@ -2219,6 +2285,7 @@ bool ApplyTrayGrid(wux::FrameworkElement const& iconList, double cellWidth) {
                                     {left, base.Top + down,
                                      slotWidth - width - left,
                                      base.Bottom - down});
+        RememberWidth(item.element, width);
     }
     g_trayGrid = true;
     if (changed) {
@@ -2957,7 +3024,10 @@ void ApplyTrayRows(TrackedElement& entry) {
         ApplyTraySlots(element, 0);
         return;
     }
-    if (entry.trayRows != columns || entry.trayItemHeight != itemHeight) {
+    // Replacing the panel rebuilds every icon, so it counts as a layout change
+    // too and waits while the layout is paused.
+    if ((entry.trayRows != columns || entry.trayItemHeight != itemHeight) &&
+        (entry.trayRows == 0 || !StackingPaused())) {
         auto itemsPanel = LoadWrapGridTemplate(
             columns, static_cast<int>(iconWidth),
             static_cast<int>(itemHeight));
@@ -2970,6 +3040,7 @@ void ApplyTrayRows(TrackedElement& entry) {
         g_selfSetting = false;
         entry.trayRows = columns;
         entry.trayItemHeight = itemHeight;
+        CountStackChange();
         Wh_Log(L"Tray icons in %d columns (%d icons, %d rows), icon slot"
                L" %.0fx%.0f",
                columns, shown, rows, entry.baseWidth, itemHeight);
