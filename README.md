@@ -122,7 +122,7 @@ Settings: RowHeight (default 48), Rows (default 1), MinRows (default 1), MaxRows
 
 Limits: it works in explorer.exe only, on x86-64. Only a horizontal taskbar on the primary monitor is resized. Only one program can use XAML diagnostics in explorer at a time, so it can clash with Windows 11 Taskbar Styler, TranslucentTB or ExplorerBlurMica.
 
-It adapts GPL-3.0 code from Windows 11 Taskbar Styler, so this one mod is GPL-3.0. See [Credits](#credits). Version 0.1.20 passed layout, click and drag checks on build 29712 in a VM, and layout checks at 1 to 4 rows on build 26300 on our PC. The readme inside the mod has a changelog.
+It adapts GPL-3.0 code from Windows 11 Taskbar Styler, so this one mod is GPL-3.0. See [Credits](#credits). Version 0.1.20 passed layout, click and drag checks on build 29712 in a VM, and layout checks at 1 to 4 rows on build 26300 on our PC. The readme inside the mod has a changelog, with a link to it at the top.
 
 ### Taskbar Disable Thumbnails
 Hover a taskbar button and Windows 11 pops up a thumbnail and a text tooltip. This mod stops both, and it doesn't swap the thumbnails for a text list. It needs no PDB symbols, so it can load on a build where Microsoft hasn't published them. Tooltips are blocked by hooking the XAML ToolTip method that opens them, through the public COM layout. Thumbnails are held back by a symbol-based layer when symbols exist, and otherwise by a Win32 layer that blocks the show call of the popup window while the mouse is over the taskbar. Tray icon tooltips, the clock, Start, Search and the Task View switcher stay as they are.
@@ -258,7 +258,7 @@ windhawk-cli.exe mod settings set <id> "'key=value'"
 | bulk-copy-file-and-folder-names | 0.3.0 | explorer.exe | withExtModifier, withExtKey, noExtModifier, noExtKey, separator, quoteNames, contextMenu |
 | restart-api-logger | 0.1.0 | MoUsoCoreWorker.exe, TrustedInstaller.exe | logLevel, fileLog |
 | taskbar-always-on-top | 0.1.4 | explorer.exe | includeSecondary, intervalMs, debugLog |
-| taskbar-resize-rows-nosymbols | 0.1.27 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, TrayIconLayout, SeparateTrayIconsLayout, FillAroundClock, TrayHighlight, EdgeResizeEnabled, EdgeResizeGripPixels |
+| taskbar-resize-rows-nosymbols | 0.1.28 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, TrayIconLayout, SeparateTrayIconsLayout, FillAroundClock, TrayHighlight, EdgeResizeEnabled, EdgeResizeGripPixels |
 | taskbar-disable-thumbnails | 0.1.0 | explorer.exe | enabled, debugLog |
 
 

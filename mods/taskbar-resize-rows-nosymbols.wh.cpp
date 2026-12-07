@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.27
+// @version         0.1.28
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -18,6 +18,8 @@
 A rewrite of the draggable multirow taskbar idea that doesn't look up any
 function by its debug symbol. It keeps working when Microsoft hasn't yet
 published PDB files for a new taskbar build.
+
+[Changelog](#changelog)
 
 ## How it works
 - The taskbar UI is reached through XAML diagnostics, the same public
@@ -103,6 +105,7 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.28: A Changelog link at the top of this page jumps to this list.
 - v0.1.27: With the Separate System Tray Icons mod on, a notification area
   layout that doesn't settle now pauses for a few seconds. Before, it could end
   explorer over and over.
