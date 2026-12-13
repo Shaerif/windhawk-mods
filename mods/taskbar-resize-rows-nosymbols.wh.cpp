@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.29
+// @version         0.1.30
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -69,6 +69,17 @@ published PDB files for a new taskbar build.
   XAML diagnostics because they reach the taskbar's XAML without debug
   symbols, and working without symbols is the reason this mod exists.
 
+## Taskbar Styler dialog
+- This mod uses XAML diagnostics. Only one XAML diagnostics consumer can be
+  active per process.
+- If Windhawk Taskbar Styler is on and its setting "XAML diagnostics consumer
+  handling" is Alert (the default), it shows a dialog when this mod connects.
+- Block means this mod never connects, so its taskbar features don't apply.
+  Allow means this mod works, and the Styler styling may break. I haven't
+  tested the exact dialog wording or what each choice does to each mod. I only
+  repeat what the Styler readme says.
+- If you run both mods, set the Styler handling to Allow, or keep this mod off.
+
 ## How it differs from similar mods
 - Taskbar height and icon size (taskbar-icon-size) sets a fixed taskbar
   height and icon size. Multirow taskbar for Windows 11 (taskbar-multirow)
@@ -105,6 +116,8 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.30: The readme describes the Taskbar Styler dialog and the Allow
+  setting that avoids it.
 - v0.1.29: The shared notification area layout is worked out only from sizes it
   can't change itself, so it settles. Replacing the icon panel is covered by
   the same pause as the margins.
