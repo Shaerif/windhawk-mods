@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.31
+// @version         0.1.32
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -46,14 +46,16 @@ published PDB files for a new taskbar build.
   the icons can stay on one line in the middle, and the icons and the clock
   can light up the full taskbar height. It's experimental.
 - The Separate System Tray Icons mod adds its own sound, Bluetooth, network,
-  Control Center and battery buttons next to the clock. With that mod on, this
-  mod stacks those buttons into the rows too, in the same order. When the
-  notification area icons fill the rows as well, the arrow for hidden icons,
-  the icons, the language indicator and those buttons share one grid with the
-  clock on the right. A wide item like the battery with its percentage takes
-  two places. The grid also uses the rows that are free above and below the
-  clock, so it gets narrower again. The clock doesn't move or change size. A
-  setting turns that off, and another one keeps the buttons on one line.
+  Control Center and battery buttons next to the clock. This mod leaves those
+  buttons on one line by default. If you set "Buttons from the Separate System
+  Tray Icons mod" to "Fill the rows" (or to "Same as the notification area
+  icons" while the icons fill the rows), it stacks them into the rows, in the
+  same order. When the notification area icons fill the rows as well, the
+  arrow for hidden icons, the icons, the language indicator and those buttons
+  share one grid with the clock on the right. A wide item like the battery
+  with its percentage takes two places. The grid also uses the rows that are
+  free above and below the clock, so it gets narrower again. The clock doesn't
+  move or change size. A setting turns the use of those free rows off.
 
 ## Limits
 - The drag grip is for the primary taskbar, and only while it's horizontal.
@@ -74,10 +76,10 @@ published PDB files for a new taskbar build.
   active per process.
 - If Windhawk Taskbar Styler is on and its setting "XAML diagnostics consumer
   handling" is Alert (the default), it shows a dialog when this mod connects.
+- Tested with Taskbar Styler 1.11.2 on build 29712: the dialog appeared, and
+  choosing Allow let both mods work.
 - Block means this mod never connects, so its taskbar features don't apply.
-  Allow means this mod works, and the Styler styling may break. I haven't
-  tested the exact dialog wording or what each choice does to each mod. I only
-  repeat what the Styler readme says.
+  The Styler readme warns that Allow might break the Styler styling.
 - If you run both mods, set the Styler handling to Allow, or keep this mod off.
 
 ## How it differs from similar mods
@@ -116,10 +118,13 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
-- v0.1.30: The readme describes the Taskbar Styler dialog and the Allow
-  setting that avoids it.
+- v0.1.32: The buttons from the Separate System Tray Icons mod stay on one
+  line by default, pick "Fill the rows" to stack them. The log counts the
+  layout changes. The readme reports the Taskbar Styler test.
 - v0.1.31: Button rows are centered on a centered taskbar, in the middle of
   the taskbar instead of at the left edge.
+- v0.1.30: The readme describes the Taskbar Styler dialog and the Allow
+  setting that avoids it.
 - v0.1.29: The shared notification area layout is worked out only from sizes it
   can't change itself, so it settles. Replacing the icon panel is covered by
   the same pause as the margins.
@@ -195,13 +200,13 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
   $options:
   - wrap: Fill the rows
   - line: One line in the middle
-- SeparateTrayIconsLayout: auto
+- SeparateTrayIconsLayout: line
   $name: Buttons from the Separate System Tray Icons mod
-  $description: Where that mod's sound, Bluetooth, network, Control Center and battery buttons go on a taskbar with two or more rows. Stacked buttons keep the one row hover and click area. Nothing changes while that mod is off.
+  $description: Where that mod's sound, Bluetooth, network, Control Center and battery buttons go on a taskbar with two or more rows. They stay on one line unless you pick "Fill the rows". Stacked buttons keep the one row hover and click area. Nothing changes while that mod is off.
   $options:
-  - auto: Same as the notification area icons
+  - line: One line in the middle (default)
   - wrap: Fill the rows
-  - line: One line in the middle
+  - auto: Same as the notification area icons
 - FillAroundClock: true
   $name: Use the rows above and below the clock
   $description: With the shared grid of the Separate System Tray Icons mod, icons also go into the rows that are free above and below the clock and notification bell, so the notification area gets narrower. The clock keeps its place and size. A row counts as free when the clock doesn't reach into it, which takes 3 rows or more and the icon size highlight.
@@ -306,12 +311,13 @@ void LoadSettings() {
         wcscmp(WindhawkUtils::StringSetting::make(L"TrayIconLayout"),
                L"line") != 0;
     {
-        // "auto", also for a value that isn't there, follows TrayIconLayout.
+        // "line" is the default, also for a value that isn't there. "auto"
+        // follows TrayIconLayout.
         auto extra =
             WindhawkUtils::StringSetting::make(L"SeparateTrayIconsLayout");
         g_settings.trayExtraWrap =
             wcscmp(extra, L"wrap") == 0 ||
-            (wcscmp(extra, L"line") != 0 && g_settings.trayWrap);
+            (wcscmp(extra, L"auto") == 0 && g_settings.trayWrap);
     }
     g_settings.fillAroundClock = Wh_GetIntSetting(L"FillAroundClock") != 0;
     g_settings.trayFullHighlight =
@@ -1776,6 +1782,9 @@ constexpr ULONGLONG kStackPauseMs = 5000;
 thread_local ULONGLONG g_stackWindowStart;
 thread_local int g_stackChanges;
 thread_local ULONGLONG g_stackPausedUntil;
+// For testers: the counted changes since the last log line.
+thread_local ULONGLONG g_stackLogStart;
+thread_local int g_stackLogged;
 
 bool StackingPaused() {
     return GetTickCount64() < g_stackPausedUntil;
@@ -1784,6 +1793,12 @@ bool StackingPaused() {
 // Counts a pass that changed margins.
 void CountStackChange() {
     ULONGLONG now = GetTickCount64();
+    g_stackLogged++;
+    if (now - g_stackLogStart >= 1000) {
+        g_stackLogStart = now;
+        Wh_Log(L"Notification area layout changes counted: %d", g_stackLogged);
+        g_stackLogged = 0;
+    }
     if (now - g_stackWindowStart >= 1000) {
         g_stackWindowStart = now;
         g_stackChanges = 0;
