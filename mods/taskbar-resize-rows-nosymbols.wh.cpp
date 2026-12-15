@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.30
+// @version         0.1.31
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -118,6 +118,8 @@ Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 ## Changelog
 - v0.1.30: The readme describes the Taskbar Styler dialog and the Allow
   setting that avoids it.
+- v0.1.31: Button rows are centered on a centered taskbar, in the middle of
+  the taskbar instead of at the left edge.
 - v0.1.29: The shared notification area layout is worked out only from sizes it
   can't change itself, so it settles. Replacing the icon panel is covered by
   the same pause as the margins.
@@ -1357,10 +1359,27 @@ void ArrangeRows(TrackedElement& entry) {
     g_selfSetting = false;
 
     double x = 0;
+    // Windows places Start at the left edge in left mode and at the start of
+    // its centered button group in centered mode. That slot start is only
+    // used to tell the two modes apart, because the list is widened below and
+    // Windows centers the group in the wider list, so the slot start moves
+    // with the list width. The centered start comes from the taskbar width
+    // and the width of the packed block instead, neither of which our row
+    // offsets or the list margin change.
+    bool centered = !items.empty() && items[0].slot.X > 0.5;
     int row = 0;
     // Space left empty at the end of each full row, because the next button
     // didn't fit there.
     double rowEndGaps = 0;
+    // Right end of the widest row, which is the width of the packed block.
+    double blockWidth = 0;
+    struct Placement {
+        wux::FrameworkElement element{nullptr};
+        double x;
+        double slotX;
+        int row;
+    };
+    std::vector<Placement> placed;
     std::vector<int> perRow(rows + 1, 0);
     for (auto& item : items) {
         double width = item.slot.Width;
@@ -1379,9 +1398,30 @@ void ArrangeRows(TrackedElement& entry) {
             perRow[rows]++;
             continue;
         }
-        SetRowOffset(item.element, x - item.slot.X, row * rowHeight);
+        placed.push_back({item.element, x, item.slot.X, row});
         perRow[row]++;
         x += width;
+        blockWidth = std::max(blockWidth, x);
+    }
+
+    // On a centered taskbar the block sits in the middle of the taskbar, as
+    // the one row group did. It stays clear of the left edge of the list and
+    // of the notification area.
+    double blockStart = 0;
+    if (centered) {
+        try {
+            double repeaterLeft =
+                repeater.TransformToVisual(frame).TransformPoint({0, 0}).X;
+            blockStart = (frameWidth - blockWidth) / 2 - repeaterLeft;
+            blockStart = std::min(blockStart, rowWidth - blockWidth);
+            blockStart = std::max(blockStart, 0.0);
+        } catch (...) {
+            blockStart = 0;
+        }
+    }
+    for (auto const& p : placed) {
+        SetRowOffset(p.element, blockStart + p.x - p.slotX,
+                     p.row * rowHeight);
     }
 
     // The button list is made exactly as wide as the rows can hold, so Windows

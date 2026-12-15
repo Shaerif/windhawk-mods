@@ -258,11 +258,14 @@ windhawk-cli.exe mod settings set <id> "'key=value'"
 | bulk-copy-file-and-folder-names | 0.3.0 | explorer.exe | withExtModifier, withExtKey, noExtModifier, noExtKey, separator, quoteNames, contextMenu |
 | restart-api-logger | 0.1.0 | MoUsoCoreWorker.exe, TrustedInstaller.exe | logLevel, fileLog |
 | taskbar-always-on-top | 0.1.4 | explorer.exe | includeSecondary, intervalMs, debugLog |
-| taskbar-resize-rows-nosymbols | 0.1.30 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, TrayIconLayout, SeparateTrayIconsLayout, FillAroundClock, TrayHighlight, EdgeResizeEnabled, EdgeResizeGripPixels |
+| taskbar-resize-rows-nosymbols | 0.1.31 | explorer.exe | RowHeight, Rows, MinRows, MaxRows, IconSize, MultirowLayout, TrayIconLayout, SeparateTrayIconsLayout, FillAroundClock, TrayHighlight, EdgeResizeEnabled, EdgeResizeGripPixels |
 | taskbar-disable-thumbnails | 0.1.0 | explorer.exe | enabled, debugLog |
 
 
 ## Status
+
+Centered taskbars keep their button rows centered when wrapping is enabled.
+
 Tested on Windows 11 build 26300 with a single monitor. Eight of the eleven mods have a recorded live test. The restart API logger and the taskbar resize mod don't. Taskbar Always On Top was also tested on build 29683 in a VM. The guides in the docs folder have the screenshots.
 
 - Title Bar Scroll Roll-Up: checked on a plain test window. Scroll up rolled it up and scroll down brought it back.
