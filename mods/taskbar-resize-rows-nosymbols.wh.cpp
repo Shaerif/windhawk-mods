@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.34
+// @version         0.1.35
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -122,6 +122,8 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.35: The Widgets button is no longer packed like a task button. The rows
+  keep clear of it. Not tried with Widgets on.
 - v0.1.34: The readme now says only what was tested with the Styler.
 - v0.1.33: Rows should stay centered when a Widgets button is listed before
   Start at the left edge of a centered taskbar. Not tried with Widgets on.
@@ -991,6 +993,11 @@ bool IsStartButton(wux::FrameworkElement const& element) {
     return false;
 }
 
+// The Widgets (weather) button is an item of the button list too.
+bool IsWidgetsButton(wux::FrameworkElement const& element) {
+    return ClassNameOf(element) == L"Taskbar.AugmentedEntryPointButton";
+}
+
 // True on the thread that runs the XAML of the primary taskbar. Only that
 // taskbar has a grip. Looked up again every two seconds.
 bool IsPrimaryTaskbarThread() {
@@ -1290,6 +1297,7 @@ void ArrangeRows(TrackedElement& entry) {
     std::vector<Item> items;
     Item trayItem;
     wux::FrameworkElement trayFrame{nullptr};
+    Item widgets;
     int count = wuxm::VisualTreeHelper::GetChildrenCount(repeater);
     for (int i = 0; i < count; i++) {
         auto child = wuxm::VisualTreeHelper::GetChild(repeater, i)
@@ -1310,6 +1318,15 @@ void ArrangeRows(TrackedElement& entry) {
                 trayItem = {child, slot};
                 continue;
             }
+        }
+        // The Widgets card is taller than a row. It isn't packed, and the
+        // rows keep clear of it below.
+        if (IsWidgetsButton(child)) {
+            g_selfSetting = true;
+            ClearOneRowHeight(child);
+            g_selfSetting = false;
+            widgets = {child, slot};
+            continue;
         }
         items.push_back({child, slot});
     }
@@ -1350,6 +1367,38 @@ void ArrangeRows(TrackedElement& entry) {
         return a.slot.X < b.slot.X;
     });
 
+    // Windows places Start at the left edge in left mode and at the start of
+    // its centered button group in centered mode. That slot start is only
+    // used to tell the two modes apart, because the list is widened below and
+    // Windows centers the group in the wider list, so the slot start moves
+    // with the list width. The centered start comes from the taskbar width
+    // and the width of the packed block instead, neither of which our row
+    // offsets or the list margin change.
+    bool centered = !items.empty() && items[0].slot.X > 0.5;
+
+    // Widgets sits at the left edge of a centered taskbar, so the rows start
+    // after it. On a left aligned taskbar it sits before the notification
+    // area, so the rows end before it. It's moved there sideways, since the
+    // place Windows gives it in the widened list isn't relied on.
+    double widgetsLeft = 0;
+    double widgetsWidth = 0;
+    if (widgets.element) {
+        double reserved = centered ? widgets.slot.X + widgets.slot.Width
+                                   : widgets.slot.Width;
+        if (reserved > 0 && reserved < rowWidth / 2) {
+            rowWidth -= reserved;
+            widgetsWidth = reserved;
+            if (centered) {
+                widgetsLeft = reserved;
+                SetRowOffset(widgets.element, 0, 0);
+            } else {
+                SetRowOffset(widgets.element, rowWidth - widgets.slot.X, 0);
+            }
+        } else {
+            SetRowOffset(widgets.element, 0, 0);
+        }
+    }
+
     // Rows fill from the top, Start first. The rows under the first one start
     // after the Start button, so the Start column holds nothing but Start and
     // a click anywhere in it can open Start (the grip window does that part).
@@ -1372,26 +1421,6 @@ void ArrangeRows(TrackedElement& entry) {
     g_selfSetting = false;
 
     double x = 0;
-    // Windows places Start at the left edge in left mode and at the start of
-    // its centered button group in centered mode. That slot start is only
-    // used to tell the two modes apart, because the list is widened below and
-    // Windows centers the group in the wider list, so the slot start moves
-    // with the list width. The centered start comes from the taskbar width
-    // and the width of the packed block instead, neither of which our row
-    // offsets or the list margin change.
-    // A Widgets button could be listed before Start and sit at the left edge
-    // on a centered taskbar too. So the mode is read from the Start slot, less
-    // the width of the items listed before it: in left mode they fill all the
-    // space before Start. Without a Start item the first item is read.
-    bool centered = !items.empty() && items[0].slot.X > 0.5;
-    double leadingWidth = 0;
-    for (auto const& item : items) {
-        if (IsStartButton(item.element)) {
-            centered = item.slot.X - leadingWidth > 0.5;
-            break;
-        }
-        leadingWidth += item.slot.Width;
-    }
     int row = 0;
     // Space left empty at the end of each full row, because the next button
     // didn't fit there.
@@ -1438,10 +1467,11 @@ void ArrangeRows(TrackedElement& entry) {
             double repeaterLeft =
                 repeater.TransformToVisual(frame).TransformPoint({0, 0}).X;
             blockStart = (frameWidth - blockWidth) / 2 - repeaterLeft;
-            blockStart = std::min(blockStart, rowWidth - blockWidth);
-            blockStart = std::max(blockStart, 0.0);
+            blockStart =
+                std::min(blockStart, widgetsLeft + rowWidth - blockWidth);
+            blockStart = std::max(blockStart, widgetsLeft);
         } catch (...) {
-            blockStart = 0;
+            blockStart = widgetsLeft;
         }
     }
     for (auto const& p : placed) {
@@ -1536,6 +1566,10 @@ void ArrangeRows(TrackedElement& entry) {
     for (int i = 0; i <= rows; i++) {
         summary += (i == rows ? L", left over " : L" ") +
                    std::to_wstring(perRow[i]);
+    }
+    if (widgetsWidth > 0) {
+        summary += L", kept for Widgets " +
+                   std::to_wstring(static_cast<int>(widgetsWidth));
     }
     if (summary != g_lastRowsSummary) {
         g_lastRowsSummary = summary;
