@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.33
+// @version         0.1.34
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -63,8 +63,8 @@ published PDB files for a new taskbar build.
 - With the wrap option off, the taskbar buttons, the search box and the
   highlight behind the active button stretch to the full height of a taller
   taskbar. Windows draws them that way, the mod doesn't change them.
-- This mod doesn't work together with Windows 11 Taskbar Styler or other
-  tools that use XAML diagnostics in explorer.exe, such as TranslucentTB and
+- Don't run this mod together with Windows 11 Taskbar Styler or other tools
+  that use XAML diagnostics in explorer.exe, such as TranslucentTB and
   ExplorerBlurMica. Use one of them at a time. With Styler 1.11.2 on build
   29712, Styler asked at each explorer start whether to block this mod, and
   the taskbar stayed hidden until that question was answered. The mod uses
@@ -76,11 +76,15 @@ published PDB files for a new taskbar build.
   active per process.
 - If Windhawk Taskbar Styler is on and its setting "XAML diagnostics consumer
   handling" is Alert (the default), it shows a dialog when this mod connects.
-- Tested with Taskbar Styler 1.11.2 on build 29712: the dialog appeared, and
-  choosing Allow let both mods work.
-- Block means this mod never connects, so its taskbar features don't apply.
-  The Styler readme warns that Allow might break the Styler styling.
-- If you run both mods, set the Styler handling to Allow, or keep this mod off.
+- Tested with Taskbar Styler 1.11.2 on build 29712: the dialog asked whether
+  to block this mod. After the answer No, both mods loaded and the rows
+  worked. I didn't check the Styler's own styling.
+- Going by the Styler's source code, the answer Yes, or the Block setting,
+  means this mod never connects, so its taskbar features don't apply. I
+  haven't tried that.
+- The Styler also has an Allow setting. I haven't tried it, and the Styler
+  readme warns that it might break the Styler styling.
+- Use one XAML diagnostics tool at a time.
 
 ## How it differs from similar mods
 - Taskbar height and icon size (taskbar-icon-size) sets a fixed taskbar
@@ -118,6 +122,7 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.34: The readme now says only what was tested with the Styler.
 - v0.1.33: Rows should stay centered when a Widgets button is listed before
   Start at the left edge of a centered taskbar. Not tried with Widgets on.
 - v0.1.32: The buttons from the Separate System Tray Icons mod stay on one
