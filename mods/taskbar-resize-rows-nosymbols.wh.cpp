@@ -2,7 +2,7 @@
 // @id              taskbar-resize-rows-nosymbols
 // @name            Taskbar Resize and Rows Without Symbols
 // @description     A taller, multi row Windows 11 taskbar with a top edge you can drag. Uses XAML diagnostics and Win32 only, no PDB symbols.
-// @version         0.1.32
+// @version         0.1.33
 // @author          Shaerif
 // @github          https://github.com/Shaerif
 // @license         GPL-3.0
@@ -118,6 +118,8 @@ Three projects shaped this mod.
 Because it adapts GPL-3.0 code, this mod is GPL-3.0.
 
 ## Changelog
+- v0.1.33: Rows should stay centered when a Widgets button is listed before
+  Start at the left edge of a centered taskbar. Not tried with Widgets on.
 - v0.1.32: The buttons from the Separate System Tray Icons mod stay on one
   line by default, pick "Fill the rows" to stack them. The log counts the
   layout changes. The readme reports the Taskbar Styler test.
@@ -1372,7 +1374,19 @@ void ArrangeRows(TrackedElement& entry) {
     // with the list width. The centered start comes from the taskbar width
     // and the width of the packed block instead, neither of which our row
     // offsets or the list margin change.
+    // A Widgets button could be listed before Start and sit at the left edge
+    // on a centered taskbar too. So the mode is read from the Start slot, less
+    // the width of the items listed before it: in left mode they fill all the
+    // space before Start. Without a Start item the first item is read.
     bool centered = !items.empty() && items[0].slot.X > 0.5;
+    double leadingWidth = 0;
+    for (auto const& item : items) {
+        if (IsStartButton(item.element)) {
+            centered = item.slot.X - leadingWidth > 0.5;
+            break;
+        }
+        leadingWidth += item.slot.Width;
+    }
     int row = 0;
     // Space left empty at the end of each full row, because the next button
     // didn't fit there.
