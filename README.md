@@ -1,6 +1,6 @@
 # Windhawk mods for Windows 11: window management, focus, and clipboard fixes
 
-A set of eleven custom [Windhawk](https://windhawk.net) mods for Windows 11. Ten of them fix a single everyday annoyance: windows that open off screen, no way to cycle through an app's windows, focus that needs a click, tall title bars you can't fold away, apps that forget where you put them, a clipboard that freezes, Copy as path when you only want the names of one or many files and folders, an auto-hidden taskbar that slides in behind a window, a taskbar you can't make taller, and taskbar buttons that pop up thumbnails and tooltips whenever you hover them. The eleventh logs which Windows API call Windows Update uses when it restarts your PC. They're written in C++, ten are MIT licensed and the taskbar resize mod is GPL-3.0, and you can install any of them on its own.
+A set of twelve custom [Windhawk](https://windhawk.net) mods for Windows 11. Eleven of them fix a single everyday annoyance: windows that open off screen, no way to cycle through an app's windows, focus that needs a click, tall title bars you can't fold away, apps that forget where you put them, a clipboard that freezes, a pin button in the Win+V history that does nothing, Copy as path when you only want the names of one or many files and folders, an auto-hidden taskbar that slides in behind a window, a taskbar you can't make taller, and taskbar buttons that pop up thumbnails and tooltips whenever you hover them. The twelfth logs which Windows API call Windows Update uses when it restarts your PC. They're written in C++, ten are MIT licensed and the taskbar resize mod is GPL-3.0, and you can install any of them on its own.
 
 We build these because Windows 11 leaves small gaps that Mac and Linux desktops filled years ago. We'd rather patch a gap once, in a mod we can read and change, than live with it or install a large tweaking suite for one feature.
 
@@ -29,6 +29,7 @@ Eight of the eleven mods have their own step-by-step tutorial in the docs folder
 | Title Bar Scroll Roll-Up | A window you want to fold out of the way | explorer.exe | `mods/titlebar-scroll-rollup.wh.cpp` |
 | Window Rules | Apps open at a random spot, size, or opacity every time | All apps except File Explorer and core system processes | `mods/window-rules.wh.cpp` |
 | Clipboard Hang Watchdog | Copy and paste stop working and you don't know why | explorer.exe | `mods/clipboard-hang-watchdog.wh.cpp` |
+| Clipboard Pin | The pin button is missing in the Win+V clipboard history, or it does nothing | TextInputHost.exe | `mods/clipboard-pin.wh.cpp` |
 | Bulk Copy File and Folder Names | Copy as path gives full paths when you only want the names of one or many files and folders | explorer.exe | `mods/bulk-copy-file-and-folder-names.wh.cpp` |
 | Restart API Logger | Windows Update restarts your PC and you can't tell which API call it used | MoUsoCoreWorker.exe and TrustedInstaller.exe | `mods/restart-api-logger.wh.cpp` |
 | Taskbar Always On Top | An auto-hidden taskbar slides in behind a window that covers the screen edge | explorer.exe | `mods/taskbar-always-on-top.wh.cpp` |
